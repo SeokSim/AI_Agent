@@ -1,0 +1,17 @@
+N-09 / D-07 가상 QA 입력 검증 실습
+검증 규칙: case_id·status 헤더 필수, status의 정확한 값이 blocked면 FAIL.
+
+사용한 합성 입력 sample.csv
+case_id,status
+R-01,ready
+R-02,blocked
+R-03,ready
+
+실행 1회 · Python 표준 라이브러리 csv.DictReader
+출력 열: case_id,actual,reason
+R-01,PASS,
+R-02,FAIL,forbidden status: blocked
+R-03,PASS,
+SUMMARY pass=2 fail=1
+
+헤더가 누락된 별도 입력과 두 번째 실행의 기록은 이 파일에 없다.

@@ -1,0 +1,18 @@
+{
+  "display_information": {
+    "name": "Project_Coach",
+    "description": "비공개 채널에서 사용자의 프로젝트 착수와 결과물 검토를 돕습니다."
+  },
+  "features": {
+    "bot_user": { "display_name": "Project_Coach", "always_online": false }
+  },
+  "oauth_config": {
+    "scopes": { "bot": ["chat:write", "groups:history", "groups:read", "files:read", "users:read"] }
+  },
+  "settings": {
+    "event_subscriptions": { "bot_events": ["message.groups"] },
+    "socket_mode_enabled": true,
+    "org_deploy_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

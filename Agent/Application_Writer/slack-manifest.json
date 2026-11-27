@@ -1,0 +1,18 @@
+{
+  "display_information": {
+    "name": "Application_Writer",
+    "description": "비공개 채널에서 지원서 초안을 작성하고 첨삭합니다."
+  },
+  "features": {
+    "bot_user": { "display_name": "Application_Writer", "always_online": false }
+  },
+  "oauth_config": {
+    "scopes": { "bot": ["chat:write", "groups:history", "groups:read", "users:read"] }
+  },
+  "settings": {
+    "event_subscriptions": { "bot_events": ["message.groups"] },
+    "socket_mode_enabled": true,
+    "org_deploy_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

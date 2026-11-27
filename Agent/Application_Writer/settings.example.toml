@@ -1,0 +1,9 @@
+[slack]
+team_id = "T_EXAMPLE"
+app_id = "A_EXAMPLE"
+channel_id = "C_EXAMPLE"
+user_id = "U_EXAMPLE"
+
+[codex]
+command = "codex"
+timeout_seconds = 150

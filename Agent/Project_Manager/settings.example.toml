@@ -1,0 +1,13 @@
+[slack]
+app_id = "A_EXAMPLE"
+bot_user_id = "U_BOT_EXAMPLE"
+team_id = "T_EXAMPLE"
+channel_id = "C_EXAMPLE"
+user_id = "U_EXAMPLE"
+
+[google]
+spreadsheet_id = "REPLACE_WITH_SPREADSHEET_ID"
+
+[codex]
+command = "codex"
+timeout_seconds = 180
