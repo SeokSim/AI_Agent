@@ -20,17 +20,18 @@ paths = ["Agent/Project_Lead/README.md"]
 # Register the approved publishing apps independently of the meeting-role configuration above.
 # Records_Coordinator joins the channel for recovery, recording and reactions.
 # [change_history]
-# channel_id = "CHISTORY"
+# channel_id = "CEXAMPLEHISTORY"
 # channel_name = "code-history"
+# notion_data_source_id = "00000000-0000-0000-0000-000000000000"
 #
 # [change_history.senders.BEXAMPLE]
 # role = "Project_Lead"
-# app_id = "ALEAD"
+# app_id = "AEXAMPLELEAD"
 # paths = ["Agent/Project_Lead/"]
 #
 # [change_history.senders.BBUILDER]
 # role = "Agent_Builder"
-# app_id = "ABUILDER"
+# app_id = "AEXAMPLEBUILDER"
 # paths = ["Agent/Agent_Builder/", "Agent/Records_Coordinator/"]
 
 # Follow the verified approvals of the Project_Lead worker in the same workspace.
@@ -43,7 +44,7 @@ paths = ["Agent/Project_Lead/README.md"]
 
 # Explicit bindings are available without the local approval source. If both are set, they must agree.
 # [lead_projects.PRJ-EXAMPLE]
-# channel_id = "CPROJECT"
+# channel_id = "CEXAMPLEPROJECT"
 # lead_app_id = "ALEAD"
 # lead_bot_id = "BEXAMPLE"
 # lead_user_id = "ULEAD"

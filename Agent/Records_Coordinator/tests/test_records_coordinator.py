@@ -12,9 +12,10 @@ from unittest.mock import Mock, patch
 
 from Agent.Records_Coordinator import main as entry
 from Agent.Records_Coordinator.codex_model import Model, OPERATIONS, STRING, schema
-from Agent.Records_Coordinator.contracts import CHANGE, QUESTION, ChangeHistory, Review, Scope, Uncertain
+from Agent.Records_Coordinator.contracts import CHANGE, QUESTION, ChangeHistory, Review, Scope, Uncertain, digest
 from Agent.Records_Coordinator.git_records import GitError, GitRecords
-from Agent.Records_Coordinator.notion import Notion, paragraph
+from Agent.Records_Coordinator.meetings import permalink
+from Agent.Records_Coordinator.notion import Notion, paragraph, save_managed_page
 from Agent.Records_Coordinator.sheets import HEADERS, Sheets
 from Agent.Records_Coordinator.slack_runtime import RECEIPT, Slack, Worker, connect
 from Agent.Records_Coordinator.storage import Store, worker_lock
@@ -111,7 +112,7 @@ class FakeNotion:
         self.lose_create = False
         self.lose_update = False
 
-    def locate(self, key):
+    def locate(self, key, title=None, page_id=None):
         return self.pages.get(key)
 
     def create(self, key, title, content):
@@ -503,7 +504,7 @@ class WorkerTests(unittest.TestCase):
                       payload=(QUESTION, {"id": "schedule", "question": question}))
             key = f"RC-{CHANNEL}-{ts(start)}"
             page = self.notion.pages[key]
-            self.assertIn("미결 사항\n• schedule", page[3])
+            self.assertIn(f"미결 사항\n• {question}", page[3])
             self.assertIn("확정 결정\n미정", page[3])
             self.assertIn(source.strip(), page[3])
             self.assertIn(disagreement.strip(), page[3])
@@ -512,8 +513,8 @@ class WorkerTests(unittest.TestCase):
             self.emit(start + 6, thread=start, text="결정 schedule 확정합니다. 기한을 12월 4일로 변경합니다.")
             updated = self.notion.pages[key]
             self.assertEqual(page[:3], updated[:3])
-            self.assertIn("확정 결정\n• schedule · 확정합니다. 기한을 12월 4일로 변경합니다.", updated[3])
-            self.assertIn("결정 변경 이력\n• schedule · 확정 · 확정합니다. 첫 검토 기한은 12월 3일입니다.", updated[3])
+            self.assertIn(f"확정 결정\n• {question} · 확정합니다. 기한을 12월 4일로 변경합니다.", updated[3])
+            self.assertIn(f"결정 변경 이력\n• {question} · 확정 · 확정합니다. 첫 검토 기한은 12월 3일입니다.", updated[3])
         self.assertEqual(3, self.notion.creates)
 
     def test_notion_lost_create_response_reconciles_existing_page(self):
@@ -570,8 +571,8 @@ class WorkerTests(unittest.TestCase):
         self.emit(4, thread=1, text="결정 schedule 확정합니다. 12월 4일입니다.")
         final = self.notion.pages[key]
         self.assertEqual(original[:3], final[:3])
-        self.assertIn("확정 결정\n• schedule · 확정합니다. 12월 4일입니다.", final[3])
-        self.assertIn("결정 변경 이력\n• schedule · 확정 · 확정합니다. 12월 3일입니다.", final[3])
+        self.assertIn(f"확정 결정\n• {question} · 확정합니다. 12월 4일입니다.", final[3])
+        self.assertIn(f"결정 변경 이력\n• {question} · 확정 · 확정합니다. 12월 3일입니다.", final[3])
         self.assertFalse(self.store.get("meeting", ts(1))["pending"])
 
     def test_slack_metadata_socket_event_uses_original_thread(self):
@@ -591,6 +592,37 @@ class WorkerTests(unittest.TestCase):
 
 
 class NotionContractTests(unittest.TestCase):
+    def test_saved_identity_survives_rename_and_preserves_editorial_sections(self):
+        parent = "00000000-0000-0000-0000-000000000001"
+        api = Notion(parent, "example")
+        stamp = "1000000000.000001"
+        key, source = f"RC-{CHANNEL}-{stamp}", permalink(CHANNEL, stamp)
+        title, page, block = "시스템 운영 기준 개정", "saved-page", "saved-block"
+        legacy = "회의록 식별자 " + key + "\n이전 결정"
+        linked = "<https://app.notion.com/p/" + "a"*32 + "|검토 근거>"
+        final = f"확정 결정\nv2 · 수정\n{linked}\n\n회의 원문\n{source}"
+        store = {page: [
+            {"id": "notes", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "담당자 검토와 근거"}]}},
+            {"id": block, "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": legacy}]}}]}
+        api.children = lambda identifier: store[identifier]
+        def request(method, path, data=None):
+            if method == "GET":
+                self.assertEqual("pages/" + page, path)
+                return {"id": page, "url": "https://example.com/meeting", "parent": {"page_id": parent}}
+            self.assertEqual(("PATCH", "blocks/" + block), (method, path))
+            store[page][1]["paragraph"]["rich_text"] = [
+                {**item, "plain_text": item["text"]["content"]} for item in data["paragraph"]["rich_text"]]
+        api.request = Mock(side_effect=request)
+        state = {"page": page, "written": digest(legacy)}
+        for _ in range(2):
+            save_managed_page(api, key, title, final, state, lambda: None)
+        self.assertEqual(1, sum(args[0] == "PATCH" for args, kwargs in api.request.call_args_list))
+        self.assertEqual(final, api.locate(key, title, page)[3])
+        self.assertEqual("담당자 검토와 근거", store[page][0]["paragraph"]["rich_text"][0]["plain_text"])
+        store[parent] = [{"id": page, "type": "child_page", "child_page": {"title": title}}]
+        self.assertEqual(page, api.locate(key, title)[0])
+        self.assertIsNone(api.locate("RC-CEXAMPLE-1000000000.000002", title))
+
     def test_single_worker_lock_and_release(self):
         with TemporaryDirectory(dir=FOLDER / ".runtime") as directory:
             path = Path(directory) / "worker.lock"

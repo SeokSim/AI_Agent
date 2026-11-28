@@ -630,7 +630,8 @@ class MentionMeeting:
                 elif before == "waiting":
                     receipt = self.documents.receipt(key_doc)
                     if receipt and receipt["state"] == "saved":
-                        text = (answer.get("_summary") or "자료의 저장 본문을 확인했습니다.") + "\n" + title_link(receipt["title"], receipt["url"])
+                        text = ("[기록 완료] " + title_link(receipt["title"], receipt["url"]) + "\n결과 : "
+                                + (answer.get("_summary") or "자료의 저장 본문을 확인했습니다."))
                         answer, state = self.followup(row, text), "ready"
                     elif receipt and receipt["state"] == "blocked":
                         answer, state = self.followup(row, "Notion 저장에 확인이 필요합니다. " + receipt["error"]), "ready"

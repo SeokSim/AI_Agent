@@ -8,16 +8,19 @@ import re
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit, urlunsplit
 
 from .contracts import REMOTE, Review, SHA, digest, fits, requires_review
 
 
 TEXT_TYPES = {".md", ".txt", ".py", ".ps1", ".sh", ".toml", ".json", ".yml", ".yaml",
-              ".ini", ".cfg", ".js", ".css", ".html", ".ts", ".jsx", ".tsx", ".rst", ".sql", ".bat", ".cmd"}
+              ".ini", ".cfg", ".js", ".css", ".html", ".ts", ".jsx", ".tsx", ".rst", ".sql", ".bat", ".cmd",
+              ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".fs", ".go", ".rs", ".java", ".kt", ".rb", ".swift",
+              ".mjs", ".cjs", ".vue", ".svelte", ".scss", ".psm1", ".psd1", ".xml", ".gradle", ".proto"}
 TEXT_NAMES = {".gitignore", ".gitattributes", ".gitmodules", ".env.example", "dockerfile", "makefile"}
 PRIVATE = re.compile(
     r"(?ix) -----BEGIN\s+[^\n]*PRIVATE\s+KEY----- |"
-    r" xox[baprs]-[\w-]{8,} | (?:gh[pousr]_|github_pat_|sk-(?:proj-)?|ntn_)[\w-]{16,} |"
+    r" xox[baprs]-[\w-]{8,} | xapp-[\w-]{8,} | (?:gh[pousr]_|github_pat_|sk-(?:proj-)?|ntn_|secret_)[\w-]{16,} |"
     r" (?:AKIA|ASIA)[A-Z0-9]{16} | ya29\.[\w-]{12,} |"
     r" \b\d{6}-[1-8]\d{6}\b | \b01[016789][- .]?\d{3,4}[- .]?\d{4}\b |"
     r" \b[A-Z0-9._%+\-]+@(?!example\.(?:com|org|net)\b)[A-Z0-9.\-]+\.[A-Z]{2,}\b |"
@@ -40,9 +43,38 @@ class GitError(RuntimeError):
     pass
 
 
-def safe_text(text):
+WORKSPACE_URL = re.compile(r"""(?i)\b(?:https?://[^\s<>{}\[\]()"'\x60]+|(?:slackMessage|collection|notion)://[^\s<>{}\[\]()"'\x60]+)""")
+
+
+def internal_links(text):
+    links = []
+    for match in WORKSPACE_URL.finditer(text):
+        raw = match[0].rstrip(".,;")
+        url = urlsplit(raw)
+        host = (url.hostname or "").lower()
+        if ((url.scheme.lower() == "slackmessage" and (host == "slack.com" or host.endswith(".slack.com")))
+                or (url.scheme.lower() in {"notion", "collection"} and host)
+                or host.endswith(".notion.site") or host == "notion.site"
+                or ((host in {"notion.so", "notion.com"} or host.endswith((".notion.so", ".notion.com")))
+                    and re.search(r"(?i)[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}", raw))
+                or ((host == "slack.com" or host.endswith(".slack.com"))
+                    and re.match(r"/(?:archives|client|files)/[A-Z][A-Z0-9]{6,}", url.path))
+                or (host in {"docs.google.com", "drive.google.com", "sheets.google.com"}
+                    and re.search(r"/(?:d|folders)/[\w-]{12,}|[?&]id=[\w-]{12,}", raw))):
+            # Share keys and other query parameters may be credentials. Retain only the document path.
+            canonical = urlunsplit((url.scheme, host, url.path, "", ""))
+            if host == "drive.google.com" and (doc := re.search(r"[?&]id=([\w-]{12,})", raw)):
+                canonical = "https://drive.google.com/open?id=" + doc[1]
+            if canonical not in links:
+                links.append(canonical)
+    return links
+
+
+def safe_text(text, *, allow_internal_links=False):
     if PRIVATE.search(text) or any(not fits(DUMMY, match) for match in CREDENTIAL_VALUE.findall(text)):
         raise Review("비밀값 또는 개인정보로 보이는 값이 있습니다. 가상 값으로 교체하고 다시 점검해 주세요.")
+    if not allow_internal_links and internal_links(text):
+        raise Review("내부 자료 링크가 포함되어 있습니다. 제한 자료로 기록하거나 공유용 원본에서 주소를 분리하세요.")
 
 
 @dataclass(frozen=True)

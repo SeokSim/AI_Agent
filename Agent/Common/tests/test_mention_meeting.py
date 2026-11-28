@@ -9,7 +9,9 @@ from unittest.mock import patch
 from Agent.Common.mention_meeting import MentionMeeting, mentions
 from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import write_paper
-from Agent.Records_Coordinator.contracts import Uncertain
+from Agent.Records_Coordinator.contracts import Uncertain, digest
+from Agent.Records_Coordinator.meetings import permalink
+from Agent.Records_Coordinator.notion import stored_text
 
 
 LEAD = {"app_id": "A1", "bot_id": "B1", "bot_user_id": "U1"}
@@ -52,22 +54,38 @@ class MemoryNotion:
 
     def __init__(self):
         self.pages = {}
+        self.sections = {}
         self.lose_create = False
+        self.lose_append = False
 
     def children(self, parent):
         if parent == self.parent:
             return [{"id": key, "type": "child_page", "child_page": {"title": title}}
                     for key, (title, _) in self.pages.items()]
-        return [{"id": parent, "paragraph": {"rich_text": [{"plain_text": self.pages[parent][1]}]}}]
+        main = {"id": parent, "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": self.pages[parent][1]}]}}
+        return [main, *self.sections[parent]]
 
     def request(self, method, path, data=None):
         if method == "GET":
             key = path.split("/")[-1]
             return {"id": key, "url": "https://www.notion.so/" + key, "parent": {"page_id": self.parent}}
+        if method == "PATCH" and path.endswith("/children"):
+            page = path.split("/")[1]
+            for block in data["children"]:
+                block = json.loads(json.dumps(block))
+                block["id"] = f"{1000 + len(self.sections[page]):032x}"
+                for span in block["paragraph"]["rich_text"]:
+                    span["plain_text"] = span["text"]["content"]
+                self.sections[page].append(block)
+            if self.lose_append:
+                self.lose_append = False
+                raise Uncertain("문단 추가 응답 유실")
+            return {"results": self.sections[page][-1:]}
         key = f"{len(self.pages) + 1:032x}"
         title = data["properties"]["title"]["title"][0]["text"]["content"]
         text = "".join(x["text"]["content"] for x in data["children"][0]["paragraph"]["rich_text"])
         self.pages[key] = (title, text)
+        self.sections[key] = []
         if self.lose_create:
             self.lose_create = False
             raise Uncertain("응답 유실")
@@ -154,12 +172,15 @@ class MeetingTest(unittest.TestCase):
         with self.documents.db() as db:
             db.execute("UPDATE submissions SET due=0")
         self.assertTrue(self.documents.publish("T1", notion, lambda _: True))
-        self.assertIn("나중에 찾습니다", next(iter(notion.pages.values()))[1])
+        page = next(iter(notion.pages))
+        self.assertIn("나중에 찾습니다", stored_text(notion.sections[page][0]))
         self.pump(engine)
         engine.accept(event)
         self.pump(self.engine())
         self.assertEqual(len(self.client.posts), 2)
         self.assertIn("https://www.notion.so/", self.client.posts[-1]["text"])
+        self.assertIn("#" + notion.sections[page][0]["id"], self.client.posts[-1]["text"])
+        self.assertTrue(self.client.posts[-1]["text"].startswith("[기록 완료]"))
         self.assertEqual(self.client.posts[-1]["metadata"]["event_payload"]["stage"], "result")
         self.assertEqual(len(notion.pages), 1)
 
@@ -178,8 +199,69 @@ class MeetingTest(unittest.TestCase):
         self.assertEqual(len(notion.pages), 1)
         title, text = next(iter(notion.pages.values()))
         self.assertNotIn(ROOT, title)
-        self.assertIn("회의 정리\n\n주제와 담당", text)
-        self.assertIn("역할 의견과 근거", text)
+        self.assertIn("회의 정리\n\n제목 기준 회의록", text)
+        sections = next(iter(notion.sections.values()))
+        self.assertIn("역할 의견과 근거", stored_text(sections[0]))
+        self.assertIn("주제와 담당", stored_text(sections[1]))
+        self.assertTrue(all("#" + block["id"] in text for block in sections))
+
+    def test_lost_role_block_response_recovers_same_anchor_and_preserves_user_blocks(self):
+        notion = MemoryNotion()
+        notion.lose_append = True
+        doc = {"kind": "material", "topic": "운영 기준", "heading": "조건 확인", "body": "기존 기준을 유지합니다."}
+        first = self.documents.submit("T1", "C1", ROOT, ROOT, "Project_Lead", "scope", doc)
+        self.documents.publish("T1", notion, lambda _: True)
+        self.assertEqual(self.documents.receipt(first)["state"], "pending")
+        page = next(iter(notion.pages))
+        note = {"id": "manual", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "사람이 쓴 메모"}]}}
+        notion.sections[page].insert(0, note)
+        with self.documents.db() as db:
+            db.execute("UPDATE submissions SET due=0")
+        queue = MeetingDocuments(self.documents.path)
+        queue.publish("T1", notion, lambda _: True)
+        second = queue.submit("T1", "C1", ROOT, SECOND, "Policy_Manager", "scope", doc)
+        queue.publish("T1", notion, lambda _: True)
+        self.assertEqual(queue.submit("T1", "C1", ROOT, ROOT, "Project_Lead", "scope", doc), first)
+        self.assertFalse(queue.publish("T1", notion, lambda _: True))
+        self.assertEqual(len(notion.pages), 1)
+        self.assertEqual(len(notion.sections[page]), 3)
+        self.assertEqual(notion.sections[page][0], note)
+        self.assertNotEqual(queue.receipt(first)["url"], queue.receipt(second)["url"])
+        self.assertEqual(notion.pages[page][1].count("slack.com/archives"), 1)
+
+    def test_existing_one_block_page_migrates_old_evidence_only_after_prior_text_is_verified(self):
+        notion = MemoryNotion()
+        page = "a" * 32
+        title = "공통 기준 — 회의 자료와 회의록"
+        source = permalink("C1", ROOT)
+        legacy_body = "과거 근거 문장\n사용자 · " + permalink("C1", SECOND)
+        legacy = title + "\n\n역할별 검토 자료\n\nPolicy_Manager · 기준\n" + legacy_body + "\n\n회의 원문\n" + source
+        notion.pages[page], notion.sections[page] = (title, legacy), []
+        old = {"role": "Policy_Manager", "ts": ROOT, "kind": "material", "heading": "기준", "body": legacy_body}
+        state = {"page": page, "url": "https://www.notion.so/" + page, "written": digest(legacy),
+                 "title": title, "content": legacy, "entries": {"old": old}}
+        with self.documents.db() as db:
+            db.execute("INSERT INTO pages VALUES(?,?,?,?)", ("T1", "C1", ROOT, json.dumps(state)))
+        doc = {"kind": "material", "topic": "공통 기준", "heading": "새 확인", "body": "새로 읽은 근거 문장"}
+        key = self.documents.submit("T1", "C1", ROOT, SECOND, "Project_Lead", "scope", doc)
+        edited = legacy.replace("과거 근거 문장", "사용자 정정")
+        notion.pages[page] = (title, edited)
+        self.documents.publish("T1", notion, lambda _: True)
+        self.assertEqual(self.documents.receipt(key)["state"], "blocked")
+        self.assertEqual(notion.pages[page][1], edited)
+        self.assertFalse(notion.sections[page])
+        notion.pages[page] = (title, legacy)
+        with self.documents.db() as db:
+            db.execute("UPDATE submissions SET state='pending' WHERE id=?", (key,))
+        self.documents.publish("T1", notion, lambda _: True)
+        self.assertEqual(self.documents.receipt(key)["state"], "saved")
+        self.assertEqual(len(notion.pages), 1)
+        self.assertEqual(len(notion.sections[page]), 2)
+        body = "\n".join(stored_text(block) for block in notion.sections[page])
+        self.assertIn("과거 근거 문장", body)
+        self.assertIn("새로 읽은 근거 문장", body)
+        self.assertNotIn(permalink("C1", SECOND), body)
+        self.assertEqual(notion.pages[page][1].count(source), 1)
 
     def test_scope_withdrawal_and_unverified_evidence_do_not_publish(self):
         key = self.documents.submit("T1", "C1", ROOT, ROOT, "Project_Lead", "old", {})

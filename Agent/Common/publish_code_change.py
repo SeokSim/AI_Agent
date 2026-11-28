@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
@@ -15,8 +16,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from Agent.Common.slack_reply import slack_reply
-from Agent.Records_Coordinator.contracts import CHANGE, SHA, Change, Review, Sender, excluded, fits, repo_path
-from Agent.Records_Coordinator.git_records import MAX_FILE_BYTES, TEXT_NAMES, TEXT_TYPES, GitError, GitRecords, safe_text
+from Agent.Records_Coordinator.change_history import permitted_file, prepare_private
+from Agent.Records_Coordinator.contracts import CHANGE, SHA, Change, Review, Sender, fits, repo_path
+from Agent.Records_Coordinator.git_records import MAX_FILE_BYTES, TEXT_NAMES, TEXT_TYPES, GitError, GitRecords, internal_links, safe_text
 
 
 ROLES = ("Agent_Builder", "Project_Lead", "Project_Manager", "Position_Analyst", "Project_Coach",
@@ -39,12 +41,14 @@ def record_config(root, role):
     return history, scope["team_id"], bot, Sender(role, tuple(item["paths"]))
 
 
-def make_snapshot(git, base, paths, sender):
-    if not paths or len(set(paths)) != len(paths):
-        raise Review("담당 변경에 속하는 파일 경로를 한 번씩 지정해 주세요.")
+def inspect_paths(git, base, paths, sender, restricted):
+    if not 1 <= len(paths) <= 40 or len({p.casefold() for p in paths}) != len(paths):
+        raise Review("담당 변경에 속하는 파일 경로를 1~40개, 한 번씩 지정해 주세요.")
+    files, private = {}, []
     for path in paths:
         repo_path(path)
-        if excluded(path) or not sender.permits(path):
+        safe_text(path)
+        if not permitted_file(path, sender):
             raise Review("등록된 역할의 소스·문서·예시 설정 경로만 지정해 주세요.")
         target = git.shared
         for part in path.split("/"):
@@ -53,15 +57,49 @@ def make_snapshot(git, base, paths, sender):
                 raise Review("링크나 Windows 연결 지점은 기록할 수 없습니다.")
         if target.exists() and not target.is_file():
             raise Review("폴더 대신 변경한 일반 파일 경로를 지정해 주세요.")
-        if target.is_file():
-            if ((target.suffix.lower() not in TEXT_TYPES and target.name.lower() not in TEXT_NAMES)
-                    or target.stat().st_size > 2 * MAX_FILE_BYTES):
-                raise Review("허용된 소스·문서·예시 설정의 일반 텍스트 파일인지 확인해 주세요.")
-            safe_text(target.read_text(encoding="utf-8-sig"))
+        tracked = git.tree(git.shared, base, path)
+        text_type = target.suffix.lower() in TEXT_TYPES or target.name.lower() in TEXT_NAMES
+        if target.is_file() and text_type and target.stat().st_size > 2 * MAX_FILE_BYTES:
+            raise Review("변경 파일이 검토 가능한 텍스트 크기를 초과했습니다.")
+        content = target.read_bytes() if target.is_file() and text_type else None
+        links = []
+        if content is not None:
+            try:
+                body = content.decode("utf-8-sig")
+            except UnicodeError:
+                raise Review("UTF-8 텍스트 파일을 확인하세요.") from None
+            if "\0" in body:
+                raise Review("텍스트 파일에 바이너리 데이터가 있습니다.")
+            safe_text(body, allow_internal_links=True)
+            links = internal_links(body)
+        if restricted or links or not text_type or (not target.is_file() and not tracked):
+            fingerprint = sha256(content).hexdigest() if content is not None else None
+            if content is None and target.is_file():
+                with target.open("rb") as stream:
+                    fingerprint = file_digest(stream, "sha256").hexdigest()
+            private.append({"path": path, "tracked": bool(tracked), "fingerprint": fingerprint, "links": links})
+        else:
+            files[path] = (tracked, content)
+    if files and private:
+        raise Review("Git 공유 파일과 제한 자료의 경로를 두 건으로 나누어 주세요.")
+    return files, private
+
+
+def make_snapshot(git, base, files, sender):
     with TemporaryDirectory(prefix="ai-agent-code-index-") as work:
         index = Path(work) / "index"
         git.run(git.shared, "read-tree", base, index=index)
-        git.run(git.shared, "add", "-A", "--", *paths, index=index)
+        entries = []
+        for path, (tracked, content) in files.items():
+            if content is None:
+                mode, blob = "0", "0" * 40
+            else:
+                # Use precisely the inspected bytes, even if an editor saves during publication.
+                blob = git.run(git.shared, "hash-object", "-w", "--path", path, "--stdin",
+                               data=content, read=True).decode().strip()
+                mode = tracked[0] if tracked else "100644"
+            entries.append(f"{mode} {blob}\t{path}\0")
+        git.run(git.shared, "update-index", "-z", "--index-info", index=index, data="".join(entries).encode())
         tree = git.run(git.shared, "write-tree", read=True, index=index).decode().strip()
         stamp = git.run(git.shared, "show", "-s", "--format=%cI", base, read=True).decode().strip()
         git.env.update(GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp,
@@ -70,7 +108,11 @@ def make_snapshot(git, base, paths, sender):
                        read=True).decode().strip()
 
 
-def prepare_notice(git, sender, *, base, source, paths, summary, verification):
+def prepare_notice(git, sender, *, base, source, paths, summary, verification, restricted=False):
+    safe_text(summary)
+    safe_text(verification)
+    if restricted and source:
+        raise Review("제한 기록에는 로컬 파일의 경로를 지정하세요.")
     if source and paths:
         raise Review("기존 원본 커밋과 변경 파일 목록 중 하나를 지정해 주세요.")
     if source:
@@ -84,7 +126,11 @@ def prepare_notice(git, sender, *, base, source, paths, summary, verification):
         base = base or git.run(git.shared, "rev-parse", "HEAD", read=True).decode().strip()
         if not fits(SHA, base):
             raise Review("기준 커밋은 40자리 SHA로 지정해 주세요.")
-        source = make_snapshot(git, base, paths, sender)
+        files, private = inspect_paths(git, base, paths, sender, restricted)
+        if private:
+            payload = prepare_private(git.shared, sender, private, summary, verification)
+            return payload, Change.parse(payload, sender).version
+        source = make_snapshot(git, base, files, sender)
     changes = git.differences(git.shared, base, source)
     if paths and set(changes) - set(paths):
         raise Review("지정한 파일 밖의 변경이 함께 들어 있습니다.")
@@ -124,9 +170,10 @@ def publish(client, journal, history, bot, payload, version):
         if prior:
             ts = find_notice(client, channel, bot, wire)
         else:
-            text = (f"코드 변경 {payload['role']} · {change_id}\n결과 : {payload['summary']}\n"
-                    f"검증 결과 : {payload['verification']}\n"
-                    + "\n".join(f"• {item['kind']} {item['path']}" for item in payload["paths"]))
+            scope_text = ("제한 자료 · Sheets와 Notion에 기록" if payload.get("destination") == "restricted"
+                          else "\n".join(f"• {item['kind']} {item['path']}" for item in payload["paths"]))
+            text = (f"[기록 요청] {payload['summary']}\n담당 : {payload['role']}\n"
+                    f"검증 결과 : {payload['verification']}\n자료 : {scope_text}")
             try:
                 response = client.chat_postMessage(channel=channel, metadata=wire, unfurl_links=False, unfurl_media=False,
                                                    **slack_reply(text))
@@ -172,6 +219,7 @@ def main():
     parser.add_argument("--summary")
     parser.add_argument("--verification")
     parser.add_argument("--reviewed", action="store_true")
+    parser.add_argument("--restricted", action="store_true", help="지정 경로의 변경을 Git에서 제외하고 제한 이력에 기록")
     parser.add_argument("paths", nargs="*")
     args = parser.parse_args()
     try:
@@ -187,7 +235,9 @@ def main():
         runtime.mkdir(exist_ok=True)
         git = GitRecords(ROOT, runtime, "code-history-local")
         payload, version = prepare_notice(git, sender, base=args.base, source=args.source, paths=args.paths,
-                                          summary=args.summary, verification=args.verification)
+                                          summary=args.summary, verification=args.verification, restricted=args.restricted)
+        if payload.get("destination") == "restricted" and not history.get("notion_data_source_id"):
+            raise Review("제한 자료를 보낼 승인된 Notion 변경 이력 원본을 먼저 설정하세요.")
         ts = publish(client, runtime / "code-history.sqlite3", history, bot, payload, version)
         print(f"{payload['id']} · https://app.slack.com/archives/{history['channel_id']}/p{ts.replace('.', '')}")
         return 0

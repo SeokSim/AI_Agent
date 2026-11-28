@@ -8,7 +8,8 @@ param(
     [string]$Source,
     [string]$Summary,
     [string]$Verification,
-    [switch]$Reviewed
+    [switch]$Reviewed,
+    [switch]$Restricted
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,7 @@ if ($Check) {
     }
     if ($Base) { $options += "--base=$Base" }
     if ($Source) { $options += "--source=$Source" }
+    if ($Restricted) { $options += '--restricted' }
     $options += @("--summary=$Summary", "--verification=$Verification", '--reviewed')
     if ($Paths) { $options += @('--') + $Paths }
 }
