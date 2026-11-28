@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from .contracts import Review, Uncertain, digest, encode, excluded, repo_path
+from .history_body import save_body
 from .notion import rich_text
 
 
@@ -73,7 +74,7 @@ ROLES = {"Project_Lead", "Project_Manager", "Project_Coach", "Position_Analyst",
          "Policy_Manager", "Records_Coordinator", "Agent_Builder"}
 
 
-def history_row(change, stamp, paths, details):
+def history_row(change, stamp, paths):
     roles = {parts[1] for path in paths if len(parts := path.split("/")) > 2 and parts[0] == "Agent"
              and parts[1] in ROLES}
     if any(path.startswith("Agent/Common/") or "/" not in path for path in paths):
@@ -84,8 +85,13 @@ def history_row(change, stamp, paths, details):
             "변경 ID": {"rich_text": rich_text(change.id)},
             "담당 역할": {"multi_select": [{"name": role} for role in roles]},
             "적용일": {"date": {"start": date}},
-            "변경 내용": {"rich_text": rich_text(details)},
-            "검증 결과": {"rich_text": rich_text(change.verification)}}
+            "변경 내용": {"rich_text": rich_text(brief(change.summary))},
+            "검증 결과": {"rich_text": rich_text(brief(change.verification))}}
+
+
+def brief(text):
+    text = " ".join(text.split())
+    return text if len(text) <= 120 else text[:119].rstrip() + "…"
 
 
 def read_properties(properties, expected):
@@ -102,7 +108,7 @@ def read_properties(properties, expected):
     return values
 
 
-def save_notion_row(notion, source, change_id, properties, state, checkpoint):
+def save_notion_row(notion, source, change_id, properties, state, checkpoint, *, body, legacy_details, verification):
     endpoint = f"data_sources/{source}/query"
     def find():
         result = notion.request("POST", endpoint, {
@@ -154,8 +160,26 @@ def save_notion_row(notion, source, change_id, properties, state, checkpoint):
         row = find()
     if not row or (state.get("notion_page") and state["notion_page"] != row["id"]):
         raise Uncertain("지정한 Notion 이력 원본에서 저장된 행을 확인하세요.")
-    if read_properties(row["properties"], properties) != read_properties(properties, properties):
+    current = read_properties(row["properties"], properties)
+    desired = read_properties(properties, properties)
+    legacy = dict(properties, **{"변경 내용": {"rich_text": rich_text(legacy_details)},
+                                "검증 결과": {"rich_text": rich_text(verification)}})
+    if current not in (desired, read_properties(legacy, properties)):
         raise Review("기존 Notion 변경 이력의 값이 승인된 기록과 다릅니다.")
+    save_body(notion, row["id"], body, state, checkpoint)
+    if current != desired:
+        fresh = find()
+        if not fresh or fresh["id"] != row["id"]:
+            raise Review("이력 본문 작성 중 페이지가 바뀌었습니다.")
+        latest = read_properties(fresh["properties"], properties)
+        if latest not in (current, desired):
+            raise Review("이력 본문 작성 중 사람이 편집한 속성을 확인하세요.")
+        if latest != desired:
+            notion.request("PATCH", "pages/" + row["id"], {"properties": {
+                field: properties[field] for field in ("변경 내용", "검증 결과")}})
+        updated = find()
+        if not updated or updated["id"] != row["id"] or read_properties(updated["properties"], properties) != desired:
+            raise Uncertain("이력 본문에 연결된 요약 속성의 반영을 다시 확인하세요.")
     state.update(notion_page=row["id"], notion_verified=True)
     state.pop("notion_creating", None)
     checkpoint()

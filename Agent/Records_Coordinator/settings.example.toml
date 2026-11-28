@@ -23,6 +23,7 @@ paths = ["Agent/Project_Lead/README.md"]
 # channel_id = "CEXAMPLEHISTORY"
 # channel_name = "code-history"
 # notion_data_source_id = "00000000-0000-0000-0000-000000000000"
+# handbook_data_source_id = "00000000-0000-0000-0000-000000000001"
 #
 # [change_history.senders.BEXAMPLE]
 # role = "Project_Lead"

@@ -125,6 +125,7 @@ class ChangeHistory:
     name: str
     senders: dict
     notion_data_source_id: str | None = None
+    handbook_data_source_id: str | None = None
 
     @property
     def version(self):
@@ -141,9 +142,14 @@ class ChangeHistory:
         if any(sender.role.casefold() == "records_coordinator" for sender in senders.values()):
             raise ValueError("변경 전용 채널에는 기록 담당 외의 발신 역할을 등록하세요.")
         source = item.get("notion_data_source_id")
-        if source is not None and not fits(r"[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", source):
-            raise ValueError("변경 이력의 Notion 데이터 원본 ID를 확인하세요.")
-        return cls(item["channel_id"], item["channel_name"], senders, str(UUID(source)) if source else None)
+        handbook = item.get("handbook_data_source_id")
+        uuid_pattern = r"[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+        if any(value is not None and not fits(uuid_pattern, value) for value in (source, handbook)):
+            raise ValueError("역할 지침 보드와 변경 이력의 Notion 데이터 원본 ID를 확인하세요.")
+        if handbook and (not source or UUID(handbook) == UUID(source)):
+            raise ValueError("역할 지침 보드와 변경 이력은 각각의 데이터 원본을 지정하세요.")
+        return cls(item["channel_id"], item["channel_name"], senders,
+                   str(UUID(source)) if source else None, str(UUID(handbook)) if handbook else None)
 
 
 def valid_lead_identity(binding, senders):

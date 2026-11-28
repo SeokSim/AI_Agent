@@ -12,6 +12,7 @@ from Agent.Common.workspace_tools import WorkspaceTools
 from .change_history import history_row, read_private, save_notion_row
 from .contracts import CHANGE, COMMIT_URL, QUESTION, SHA, TS, Change, RestrictedChange, Review, Uncertain, digest, fits, line, requires_review
 from .git_records import safe_text
+from .history_body import change_body
 from .lead_records import LeadRecords, REQUEST, slack_app
 from .meetings import Meetings, metadata, permalink
 
@@ -298,6 +299,8 @@ class Worker:
             current.update(channel=channel, history_scope=history.version)
             if history.notion_data_source_id:
                 current["history_notion_source"] = history.notion_data_source_id
+            if getattr(history, "handbook_data_source_id", None):
+                current["history_handbook_source"] = history.handbook_data_source_id
         if isinstance(change, RestrictedChange):
             current["restricted"] = True
         self.store.put("change", change.id, current)
@@ -332,6 +335,9 @@ class Worker:
             source = state.get("history_notion_source")
             if source and (not history or history.notion_data_source_id != source):
                 raise Review("처음 승인된 Notion 변경 이력 원본과 현재 설정이 다릅니다.")
+            handbook = state.get("history_handbook_source")
+            if handbook and (not source or handbook != getattr(history, "handbook_data_source_id", None)):
+                raise Review("처음 접수한 역할 지침 보드와 현재 설정이 다릅니다.")
             restricted = isinstance(change, RestrictedChange)
             if restricted:
                 if not source or not state.get("restricted"):
@@ -392,9 +398,15 @@ class Worker:
             if source:
                 state.update(sheet_verified=True, status="Notion 기록 대기")
                 self.store.put("change", key, state)
-                properties = history_row(change, stamp, paths, details)
+                properties = history_row(change, stamp, paths)
+                body = change_body(self.git, change, state.get("sha"), entries if restricted else None)
                 save_notion_row(self.meetings.notion, source, key, properties, state,
-                                lambda: self.store.put("change", key, state))
+                                lambda: self.store.put("change", key, state), body=body, legacy_details=details,
+                                verification=change.verification)
+                if handbook and not restricted:
+                    from .role_handbook import sync_changed_guides
+                    with self.git.confirmed_objects(state["sha"]) as repo:
+                        sync_changed_guides(self.meetings.notion, handbook, repo, state["sha"], change.paths)
             state.update(completed=True, status="기록 완료")
             state.pop("error", None)
             self.store.put("change", key, state)
@@ -411,6 +423,8 @@ class Worker:
             LOG.warning("Change %s pending (%s)", key, type(error).__name__)
             recovery = (f"\nNotion에서 이력이 없음을 직접 확인했다면 이 스레드에 ‘Notion 이력 미생성 확인’을 보내 주세요."
                         if state.get("notion_creating") and not state.get("notion_page") else "")
+            if state.get("body_pending"):
+                recovery = "\nNotion에 마지막 본문 묶음이 추가되지 않았음을 확인했다면 이 스레드에 ‘Notion 본문 미작성 확인’을 보내 주세요."
             self.notify(state["thread"], f"pending:{key}:{status}:{text}",
                         f"{key} · {status}\n{text}\n같은 스레드에서 ‘재시도 {key}’로 이어갈 수 있습니다.{recovery}", channel=channel)
 
@@ -424,6 +438,16 @@ class Worker:
             self.notify(thread, "status:" + event_id, f"{key} · {status}", channel=channel)
 
     def user_change(self, text, thread, event_id, channel):
+        if text == "Notion 본문 미작성 확인" and self.history_for(channel):
+            pending = [(key, state) for key, state in self.store.states("change")
+                       if state.get("channel") == channel and state["thread"] == thread
+                       and state["scope"] == self.scope.version and state.get("body_pending")]
+            if len(pending) == 1:
+                key, state = pending[0]
+                state["body_absence_confirmed"] = True
+                self.store.put("change", key, state)
+                self.run_change(key, state)
+            return True
         if text == "Notion 이력 미생성 확인" and self.history_for(channel):
             pending = [(key, state) for key, state in self.store.states("change")
                        if state.get("channel") == channel and state["thread"] == thread

@@ -186,6 +186,13 @@ class GitRecords:
         return blobs
 
     def verify_shared(self, work, change, blobs):
+        index_versions = [change.base, change.source]
+        head = self.run(self.shared, "rev-parse", "--verify", "HEAD", read=True).decode().strip()
+        # A checkout can stay on main while notices build on the newer review branch.
+        # Only its exact unchanged stage-0 entry qualifies as an earlier baseline.
+        if head not in index_versions and not self.run(self.shared, "merge-base", "--is-ancestor",
+                                                       head, change.base, allow=(1,)):
+            index_versions.append(head)
         for path, desired in blobs.items():
             target = self.shared
             for part in path.split("/"):
@@ -196,7 +203,7 @@ class GitRecords:
                         raise Review("공유 작업 폴더에서 링크 또는 Windows 재분석 지점이 발견됐습니다.")
             data = self.run(self.shared, "ls-files", "-z", "--stage", "--", path, read=True)
             allowed = set()
-            for version in (change.base, change.source):
+            for version in index_versions:
                 item = self.tree(work, version, path)
                 allowed.add(b"" if item is None else f"{item[0]} {item[1]} 0\t{path}\0".encode())
             if data not in allowed:
@@ -313,3 +320,14 @@ class GitRecords:
                 if not self.run(work, "merge-base", "--is-ancestor", commit, "FETCH_HEAD", allow=(1, 128)):
                     return
         raise GitError("지정 검토 브랜치에서 기록 커밋을 찾을 수 없습니다.")
+
+    @contextmanager
+    def confirmed_objects(self, commit):
+        """Read an approved revision from the remote review branch, independent of the checkout."""
+        if not fits(SHA, commit):
+            raise Review("기록된 검토 커밋을 확인하세요.")
+        with self.isolated() as work:
+            self.run(work, "fetch", "--no-tags", self.remote, self.ref)
+            if self.run(work, "merge-base", "--is-ancestor", commit, "FETCH_HEAD", allow=(1, 128)):
+                raise Review("검토 브랜치에서 역할 지침에 반영할 커밋을 확인하세요.")
+            yield work
