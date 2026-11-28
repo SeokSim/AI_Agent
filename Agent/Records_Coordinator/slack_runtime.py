@@ -534,7 +534,8 @@ class Worker:
         return True
 
 
-def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=False):
+def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=False, executable=None):
+    from Agent.Common.mention_meeting import MentionMeeting, room, scope_stamp
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
 
@@ -542,6 +543,13 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
     hello, valid, wake = threading.Event(), threading.Event(), threading.Event()
     serving = worker is not None or workspace_only
     workspace = WorkspaceTools("Records_Coordinator", runtime, slack.client, slack.scope) if serving else None
+    mentions = (MentionMeeting("Records_Coordinator", runtime, slack.client, {**slack.scope, "bot_user_id": slack.user},
+                               executable=executable)
+                if serving else None)
+
+    def may_publish(row):
+        audience = room(slack.scope["team_id"], slack.scope["user_id"], row["channel"])
+        return bool(audience and row["role"] in audience[0] and scope_stamp(*audience) == row["stamp"])
 
     def handshake(_socket, frame, _raw):
         if frame.get("type") == "hello":
@@ -556,7 +564,7 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             if frame.type == "events_api":
                 if not valid.is_set() or not serving:
                     return
-                if not workspace.accept(frame.payload) and worker is not None:
+                if not workspace.accept(frame.payload) and not mentions.accept(frame.payload) and worker is not None:
                     worker.intake(frame.payload)
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=frame.envelope_id))
             wake.set()
@@ -571,7 +579,10 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             raise Review("Socket Mode의 앱 ID와 앱 수준 토큰을 확인해 주세요.")
         LOG.info("Slack Socket Mode 확인")
         while serving and not (runtime / "stop").exists():
-            if valid.is_set() and (workspace.process_next() or (worker and (worker.deliver() or worker.process()))):
+            if valid.is_set() and (workspace.process_next() or (worker and (worker.deliver() or worker.process()))
+                                   or mentions.process_next()
+                                   or (worker and mentions.documents.publish(slack.scope["team_id"],
+                                                                            worker.meetings.notion, may_publish))):
                 continue
             wake.wait(0.5)
             wake.clear()

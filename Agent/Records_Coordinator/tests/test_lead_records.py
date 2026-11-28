@@ -6,6 +6,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
+from Agent.Common.slack_reply import slack_reply
 from Agent.Project_Lead.meeting_store import SCHEMA
 from Agent.Records_Coordinator.contracts import QUESTION, Review, Scope
 from Agent.Records_Coordinator.lead_approvals import LeadApprovals
@@ -86,13 +87,18 @@ class LeadRecordsTests(unittest.TestCase):
                          (PROJECT, "TTEST", "approved-project", CHANNEL, phase, json.dumps(binding)))
         self.restart()
 
-    def add_handoff(self, version, *, confirmed="첫 선택", choice="A", envelope_id=None, patch=None):
+    def add_handoff(self, version, *, confirmed="첫 선택", choice="A", envelope_id=None, patch=None,
+                    option_lines="A · 첫 선택\nB · 두 번째 선택", rich_text=False):
         qts, dts, rts = (ts(version * 10 + i) for i in range(3))
         qid = f"Q-1234-{version}"
         actual = "범위를 어떻게 정할까요?"
         origin = {"type": "message", "channel": CHANNEL, "thread_ts": ROOT, "user": "ULEAD",
                   "bot_id": "BLEAD", "app_id": "ALEAD"}
-        self.slack.add({**origin, "ts": qts, "text": f"{actual}\nA · 첫 선택\nB · 두 번째 선택",
+        question_text = f"{actual}\n{option_lines}"
+        body = {"text": question_text}
+        if rich_text:
+            body = {"text": " ".join(question_text.splitlines()), "blocks": slack_reply(question_text)["blocks"]}
+        self.slack.add({**origin, "ts": qts, **body,
                         "metadata": {"event_type": QUESTION, "event_payload": {
                             "id": qid, "question": actual, "schema": "records.meeting.question/v1",
                             "project_id": PROJECT, "agenda_id": AGENDA, "thread_ts": ROOT}}})
@@ -135,6 +141,19 @@ class LeadRecordsTests(unittest.TestCase):
         self.assertFalse(self.worker.process())
         self.assertEqual((0, 0, 0), (self.notion.creates, self.sheets.writes, len(self.slack.posts)))
 
+    def test_slack_formatted_options_keep_one_record_for_the_original_decision(self):
+        first = self.add_handoff(1, rich_text=True)
+        for event in (first, {**first, "event_id": "EvDuplicateFormatted"}):
+            self.worker.intake(event)
+            self.assertTrue(self.worker.process())
+        self.assertEqual((1, 1, 1), (self.notion.creates, self.sheets.writes, len(self.slack.posts)))
+        self.assertIn("v1 · 첫 선택", next(iter(self.notion.pages.values()))[3])
+
+    def test_ambiguous_slack_options_do_not_write_a_record(self):
+        self.worker.intake(self.add_handoff(1, option_lines="A · 첫 선택\n• *A :* 다른 선택"))
+        self.assertTrue(self.worker.process())
+        self.assertEqual((0, 0, 0), (self.notion.creates, self.sheets.writes, len(self.slack.posts)))
+
     def test_lost_notion_create_and_sheet_write_are_reconciled(self):
         self.notion.lose_create = True
         self.sheets.lose_write = True
@@ -170,6 +189,17 @@ class LeadRecordsTests(unittest.TestCase):
         self.assertTrue(self.worker.process())
         self.assertEqual(page_id, next(iter(self.notion.pages.values()))[0])
         self.assertEqual((1, 1, 2), (self.notion.creates, self.notion.updates, self.sheets.writes))
+
+    def test_formal_page_keeps_the_discussion_and_does_not_promote_a_suggestion_to_a_decision(self):
+        self.slack.add({"ts": ts(6), "thread_ts": ROOT, "user": "UOWNER",
+                        "text": "시간이 한 시간이라면 범위를 줄이는 방법도 검토해 보자."})
+        self.worker.intake(self.add_handoff(1))
+        self.worker.process()
+        content = next(iter(self.notion.pages.values()))[3]
+        self.assertIn("의견과 근거", content)
+        self.assertIn("시간이 한 시간이라면", content)
+        self.assertIn("v1 · 첫 선택", content.split("확정 결정\n", 1)[1])
+        self.assertNotIn("검토해 보자", content.split("확정 결정\n", 1)[1])
 
     def test_static_record_keeps_the_same_page_after_enabling_approvals(self):
         self.worker.intake(self.add_handoff(1))

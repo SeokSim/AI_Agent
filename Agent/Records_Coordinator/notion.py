@@ -16,7 +16,9 @@ def rich_text(text):
 
 def paragraph(text):
     pattern = re.compile(r"(?m)^(?:핵심 요약|안건|확정 결정|의견과 근거|주요 이견|미결 사항|후속 작업|"
-                         r"결정 변경 이력|Slack 원문과 근거)$|https://app\.slack\.com/archives/[CG][A-Z0-9]+/p[0-9]{16}")
+                         r"회의 배경|역할별 의견|검토와 확정 기록|한 시간 적용 예시|추가로 필요한 자료|근거|"
+                         r"회의 정리|역할별 검토 자료|회의 원문|결정 변경 이력|Slack 원문과 근거)$|"
+                         r"https://(?:app\.slack\.com/archives/[CG][A-Z0-9]+/p[0-9]{16}|app\.notion\.com/p/[0-9a-f]{32})")
     segments, offset = [], 0
     for match in pattern.finditer(text):
         segments.extend(rich_text(text[offset:match.start()]))
@@ -147,3 +149,39 @@ class Notion:
 
     def update(self, block, content):
         self.request("PATCH", f"blocks/{block}", paragraph(content))
+
+
+class DiscussionPage:
+    """A human-titled page. Its source permalink identifies our single managed block."""
+
+    def __init__(self, notion, title, source, state):
+        self.notion, self.title, self.source, self.state = notion, title, source, state
+
+    def locate(self, key):
+        api = self.notion
+        candidates = [self.state["page"]] if self.state.get("page") else [
+            block["id"] for block in api.children(api.parent)
+            if block["type"] == "child_page" and block["child_page"]["title"] == self.title]
+        found = []
+        for page_id in candidates:
+            page = api.request("GET", f"pages/{page_id}")
+            if page.get("parent", {}).get("page_id") != api.parent or page.get("in_trash") or page.get("archived"):
+                continue
+            for block in api.children(page_id):
+                rich = block.get("paragraph", {}).get("rich_text", [])
+                body = "".join(part["plain_text"] for part in rich)
+                if body.endswith("\n회의 원문\n" + self.source):
+                    found.append((page_id, page["url"], block["id"], body))
+        if len(found) > 1:
+            raise Review("같은 회의 원문에 연결된 관리 본문이 여러 개입니다.")
+        return next(iter(found), None)
+
+    def create(self, key, title, content):
+        result = self.notion.request("POST", "pages", {
+            "parent": {"type": "page_id", "page_id": self.notion.parent},
+            "properties": {"title": {"type": "title", "title": rich_text(title)}},
+            "children": [paragraph(content)]})
+        self.state["page"] = result["id"]
+
+    def update(self, block, content):
+        self.notion.update(block, content)

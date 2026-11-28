@@ -123,7 +123,8 @@ def main(argv=None):
                     LOG.info("Slack 공용 도구 모드 시작")
                 try:
                     connect(services["Slack"], value("RECORDS_SLACK_APP_TOKEN", "Slack 앱"),
-                            scope.slack["app_id"], RUNTIME, worker, workspace_only=args.workspace_only)
+                            scope.slack["app_id"], RUNTIME, worker, workspace_only=args.workspace_only,
+                            executable=services["Codex"].executable)
                 finally:
                     pid.unlink(missing_ok=True)
     except Exception as error:
