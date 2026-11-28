@@ -1,0 +1,83 @@
+name: Agent regression
+
+on:
+  push:
+    branches: [codex/records-review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-regression-review
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Windows agent regression
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      GIT_TERMINAL_PROMPT: "0"
+      GCM_INTERACTIVE: never
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: Install test dependencies
+        run: >-
+          python -I -m pip --isolated install --only-binary=:all:
+          slack-sdk==3.48.0 google-auth==2.63.1 requests==2.34.2 openpyxl==3.1.5
+          pypdf==6.21.4 xlrd==2.0.2 olefile==0.47 mcp==1.30.0
+      - name: Check out the exact review commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Verify checkout and prepare suite runner
+        run: |
+          $actual = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:GITHUB_SHA) { throw "Unexpected checkout" }
+          git config --global protocol.allow never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --global protocol.file.allow always
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import sys
+          import unittest
+          from pathlib import Path
+
+          role = sys.argv[1]
+          workspace = Path.cwd()
+          sys.path.insert(0, str(workspace))
+          suite = unittest.defaultTestLoader.discover(str(workspace / "Agent" / role / "tests"))
+          result = unittest.TextTestRunner(verbosity=1).run(suite)
+          external = {"test_writer.WriterTest.test_actual_codex_cli_uses_team_only_evidence"}
+          unexpected_skips = [test.id() for test, _ in result.skipped if test.id() not in external]
+          if unexpected_skips:
+              print("Unexpected skips:", ", ".join(unexpected_skips), file=sys.stderr)
+          sys.exit(0 if result.wasSuccessful() and result.testsRun > len(result.skipped) and not unexpected_skips else 1)
+          '@ | Set-Content -LiteralPath "$env:RUNNER_TEMP/regression_suite.py" -Encoding utf8
+      - name: Test Common
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Common
+      - name: Test Agent_Builder
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Agent_Builder
+      - name: Test Application_Writer
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Application_Writer
+      - name: Test Policy_Manager
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Policy_Manager
+      - name: Test Position_Analyst
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Position_Analyst
+      - name: Test Project_Coach
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Project_Coach
+      - name: Test Project_Lead
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Project_Lead
+      - name: Test Project_Manager
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Project_Manager
+      - name: Test Records_Coordinator
+        run: python -I -X utf8 "$env:RUNNER_TEMP/regression_suite.py" Records_Coordinator
