@@ -33,7 +33,7 @@ class QueueTests(unittest.TestCase):
 
     def test_poll_starts_without_messages_and_throttle_survives_lead_restart(self):
         discover, worker = Mock(), Mock()
-        with patch("Agent.Project_Lead.release_queue.LIVE_QUEUE", self.path), patch(
+        with patch("Agent.Project_Lead.release_queue.LIVE_QUEUE", self.path.resolve()), patch(
                 "Agent.Project_Lead.release_queue.launch_discovery", discover):
             self.assertFalse(self.queue.dispatch(SCOPE, launch=worker, now=10))
             other = ReleaseQueue(self.path)
