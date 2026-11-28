@@ -84,7 +84,7 @@ def main(argv=None):
         if approvals:
             approvals.check()
         if not args.workspace_only:
-            if scope.change_history:
+            if scope.change_history and not scope.legacy_channel_retired:
                 service.bind_change_history(scope.change_history)
             for project in scope.lead_projects.values():
                 service.check_project(project["channel_id"], project["lead_user_id"])

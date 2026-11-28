@@ -7,6 +7,7 @@ user_id = "UEXAMPLE"
 
 [records]
 approved = false
+legacy_channel_retired = false
 review_branch = "codex/records-review"
 spreadsheet_id = "example_spreadsheet_id_replace"
 sheet_tab = "변경 이력"
@@ -37,7 +38,7 @@ paths = ["Agent/Project_Lead/README.md"]
 # [change_history.senders.BBUILDER]
 # role = "Agent_Builder"
 # app_id = "AEXAMPLEBUILDER"
-# paths = ["Agent/Agent_Builder/", "Agent/Records_Coordinator/"]
+# paths = ["Agent/Agent_Builder/", "Agent/Records_Coordinator/", ".github/workflows/agent-regression.yml"]
 
 # Follow the verified approvals of the Project_Lead worker in the same workspace.
 # Projects must explicitly approve Records_Coordinator and verify its Slack membership.

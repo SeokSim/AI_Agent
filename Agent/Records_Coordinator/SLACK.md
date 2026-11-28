@@ -1,5 +1,11 @@
 # Slack 앱과 Windows 연결
 
+## 기존 기록 채널 종료
+
+기존 `#agent-records`를 종료한 운영 환경은 로컬 설정의 `[records]`에 `legacy_channel_retired = true`를 지정합니다. 기록 봇은 승인된 비공개 `#code-history`의 발신 앱과 멤버를 확인한 뒤 연결합니다. 변경 통지와 보호 승인은 그 원래 스레드에서 처리하고, 프로젝트 회의록은 승인된 프로젝트 채널에서 받습니다.
+
+이전 채널 ID는 과거 기록 조회에 사용합니다. 채널 삭제 전에는 미처리 입력, 미전송 답글, 원문이 필요한 회의가 남았는지 확인합니다. 운영 설정 적용 후 기록 봇을 재시작하고, `#code-history` 원문의 처리 결과와 Slack 재연결을 확인합니다.
+
 ## 앱 등록과 앱 수준 토큰 인계
 
 1. 대상 워크스페이스의 [Slack 앱 목록](https://api.slack.com/apps)에서 **Records_Coordinator** 앱을 찾습니다. 기존 앱을 찾으면 그 설치와 앱 ID를 확인합니다. 새 앱이면 [공용 Slack 등록기](../Common/slack_bootstrap.py)가 이 역할의 [매니페스트](slack-manifest.json)를 사용합니다.
