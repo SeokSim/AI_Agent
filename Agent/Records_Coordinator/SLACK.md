@@ -8,6 +8,8 @@
 
 ## 앱 등록과 앱 수준 토큰 인계
 
+아래 전용 채널 예시는 별도 설치의 최초 등록용입니다. 현재 운영에서는 기존 앱과 인증을 재사용하며, `#agent-records`를 다시 만들거나 시작 검사에 연결할 필요가 없습니다.
+
 1. 대상 워크스페이스의 [Slack 앱 목록](https://api.slack.com/apps)에서 **Records_Coordinator** 앱을 찾습니다. 기존 앱을 찾으면 그 설치와 앱 ID를 확인합니다. 새 앱이면 [공용 Slack 등록기](../Common/slack_bootstrap.py)가 이 역할의 [매니페스트](slack-manifest.json)를 사용합니다.
 2. [공식 Windows CLI](https://docs.slack.dev/tools/slack-cli/guides/installing-the-slack-cli-for-windows/)의 실행 경로를 확인합니다. 필요한 경우 같은 Windows 계정의 PowerShell에서 `slack login`으로 대상 워크스페이스를 승인합니다. `slack.exe`와 `slackcli.exe` 어느 이름이든 실제 CLI 경로를 지정할 수 있습니다.
 3. 아래 명령의 가상 ID를 로컬 설정의 값으로 바꿉니다. `--token-file`은 역할 폴더 기준입니다. `--new-app`은 같은 앱이 없음을 확인한 첫 등록에 사용합니다.
@@ -25,7 +27,7 @@ CLI가 실행되지 않아 앱 목록에서 매니페스트를 붙여넣어 앱�
 
 ## 공용 도구만 먼저 실행하는 경우
 
-전용 Slack 자격 증명과 지정 채널의 멤버십이 확인되면, 비공개 채널에서 공용 읽기와 문서 도구부터 실행할 수 있습니다.
+이 절은 전용 비공개 채널을 유지하는 별도 환경에서만 적용합니다. 현재처럼 `legacy_channel_retired = true`이면 전용 채널의 `WorkspaceTools` 수신기는 비활성입니다. 로컬에서 일반 문서를 다루려면 [공용 문서 도구](../Common/WORKSPACE_TOOLS.md#사용-방법)를 사용합니다.
 
 `settings.toml`은 설정 예시에 맞추고, 연결 범위를 승인한 뒤 시작할 때는 `[records] approved = true`를 설정합니다. 공용 도구 모드에서는 지정 사용자와 설정된 발신 봇의 채널 멤버십, Slack 연결, Codex 로그인을 확인합니다. 문서 도구는 그 Windows 계정의 Codex 연결을 사용하며 공식 기록용 Git·Sheets·Notion 연결 검사는 공식 기록 모드에서 수행합니다.
 
@@ -38,7 +40,7 @@ CLI가 실행되지 않아 앱 목록에서 매니페스트를 붙여넣어 앱�
 
 ## 공식 기록이 처리되는 채널
 
-- 수동 회의록은 `[slack].channel_id`로 지정한 비공개 채널에서 처리합니다. 지정 사용자가 `회의록 <안건>`으로 먼저 연 스레드에서 등록된 Project_Lead의 `records_meeting_question_v1` 질문과 사용자 답변을 대조합니다.
+- 옛 전용 채널을 유지하는 별도 환경(`legacy_channel_retired = false`)에서는 `[slack].channel_id`로 지정한 비공개 채널에서 수동 회의록도 처리합니다. 지정 사용자가 `회의록 <안건>`으로 먼저 연 스레드에서 등록된 Project_Lead의 `records_meeting_question_v1` 질문과 사용자 답변을 대조합니다.
 - 새 코드 변경 전용 채널을 연결할 때는 `[change_history]`에 비공개 채널 이름과 ID, `[change_history.senders.<봇 ID>]`에 기록 담당 외 각 발신 역할의 검증된 앱 ID와 허용 경로를 적습니다. 작업자는 지정 사용자·기록 봇·등록된 발신 봇의 멤버십을 대조합니다. Agent_Builder가 원본과 검증 결과를 확인한 기록 담당 변경은 Agent_Builder 봇으로 발신합니다. 기존 완료 건은 원래 스레드에서 조회할 수 있습니다. 미완료 건의 승인과 재시도는 저장된 범위와 현재 범위가 일치할 때 이어집니다. 전용 채널 설정이 없는 환경은 기존 코드 변경 경로도 사용합니다. [설정 예시](settings.example.toml)
 - 원격 Git과 Sheets 행 재조회가 끝나면 원래 통지에 ✅ 반응을 추가합니다. Slack의 `reactions:write` 권한은 Records_Coordinator 앱의 봇 토큰에 필요합니다. 반응 권한을 승인하기 전에는 같은 스레드의 `✅ 기록 완료` 답글로 완료 상태를 확인할 수 있습니다. [Slack 반응 추가](https://docs.slack.dev/reference/methods/reactions.add/)
 - 같은 작업공간에서 정식 모드로 실행할 때 `[lead_approval]`에 Project_Lead의 승인 채널과 앱·봇·봇 사용자 ID를 설정합니다. 지정 사용자의 착수 승인에 `Records_Coordinator`가 포함되고 Project_Lead가 비공개 채널의 실제 봇 멤버십을 확인하면, 기록 작업자가 로컬 승인 상태를 읽어 새 프로젝트에 자동으로 연결합니다. 프로젝트마다 설정을 편집하거나 작업자를 재시작할 필요가 없습니다. 기존 채널에 기록 봇을 추가할 때는 같은 채널과 기존 역할을 명시해 새 참여 범위를 승인합니다. [설정 예시](settings.example.toml) · [Project_Lead 운영 안내](../Project_Lead/SLACK.md#참여-에이전트와-기록-담당-연동)
