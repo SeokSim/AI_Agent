@@ -10,13 +10,13 @@ FIELDS = set((
     "확인한 사전 자료|자료|자료 버전|질문|기대 답변|선행 결론|결론|결과|실행안|근거|이견|"
     "이견과 영향|영향|권고|확정 결정|확정 내용|후속 작업|다음 단계|완료 기준|검증 결과|"
     "미확인 항목|회의록|회의록 인계|회의록 반영 상태|회의 원문|질문 원문|사용자 원문|"
-    "사용자 결정 원문|Notion|Sheets"
+    "사용자 결정 원문|다음 행동|미완료 이유|Notion|Sheets"
 ).split("|"))
 FIELD = re.compile(r"^([ \t]*)(?:[-*•]\s+)?(\*{0,2})([^:：·*\n]{1,28})\s*(.*)$")
 FIELD_SEPARATOR = re.compile(r"^[:：·]\s*(.*)$")
 LIST = re.compile(r"^([ \t]*)(?:[-*•]|\d+[.)])\s+")
 HEADING = re.compile(r"^#{1,6}\s+(.+)$")
-MEETING_HEADING = re.compile(r"^(?:회의 |착수 제안 |[A-Za-z_]+ (?:검토 요청|인계 초안|회의록 인계)|[A-Za-z_]+ · 자료 )")
+MEETING_HEADING = re.compile(r"^(?:(?:✅ )?\[(?:승인 대기건|기록 완료)\]|회의 |착수 제안 |[A-Za-z_]+ (?:검토 요청|인계 초안|회의록 인계)|[A-Za-z_]+ · 자료 )")
 INLINE = re.compile(
     r"`(?P<code>[^`\n]+)`|\*\*(?P<bold>[^*\n]+)\*\*"
     r"|\[(?P<label>[^\]\n]+)\]\((?P<markdown>https?://[^\s<>()]+)\)"

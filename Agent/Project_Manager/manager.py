@@ -5,6 +5,7 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from Agent.Common.display_numbers import DisplayNumbers
 from codex_model import ModelError
 from evidence import (
     IMAGES, MEDIA, SECTIONS, SUMMARY, archive, extract, inventory, is_reparse,
@@ -76,6 +77,7 @@ def draft_sources(draft):
 class Manager:
     def __init__(self, root, store, sheets, model):
         self.root, self.store, self.sheets, self.model = root, store, sheets, model
+        self.numbers = DisplayNumbers.for_workspace(root)
 
     def candidates(self, refresh=False):
         if refresh and self.sheets:
@@ -83,7 +85,11 @@ class Manager:
                 self.store.cache(self.sheets.index())
             except Exception as error:
                 LOG.info("Sheets 색인 오프라인 (%s)", type(error).__name__)
-        return include_local_folders(self.root, self.store.index())
+        result = include_local_folders(self.root, self.store.index())
+        for source, number in self.numbers.projects().items():
+            if source in result:
+                result[source]["display_id"] = number
+        return result
 
     def process(self, event, notify=None):
         if event["reply"] is not None:
@@ -152,11 +158,12 @@ class Manager:
             mode = route["mode"]
             if mode == "sequence":
                 return SEQUENCE_REPLY
-            targets = list(dict.fromkeys(route["ids"]))
+            by_number = {row["display_id"]: row["id"] for row in rows if row.get("display_id")}
+            targets = list(dict.fromkeys(by_number.get(value, value) for value in route["ids"]))
             if mode == "list":
                 if not rows:
                     return "조회할 프로젝트가 없습니다."
-                return "\n".join(f"• {row['name']} | {row['id'] if row['registered'] else '미등록'} | {row.get('status') or '진행 상태 미확인'}"
+                return "\n".join(f"• {row['name']} | {row.get('display_id', row['id']) if row['registered'] else '미등록'} | {row.get('status') or '진행 상태 미확인'}"
                                  for row in rows)
             if mode in {"select", "compare"}:
                 if not all(key in candidates for key in targets):
@@ -421,6 +428,8 @@ class Manager:
             if updated == before and project["status"] == draft["base_status"] and project["original"] == current_original:
                 state.pop("draft")
                 return "저장된 내용과 같습니다."
+            if not latest:
+                project["display_id"] = self.numbers.assign("PJ", project["id"], when)
             data = {"project": project, "content": updated, "before": digest(before), "when": when.isoformat(timespec="seconds"),
                     "change": draft["change"], "evidence": "\n".join(draft_sources(draft)) or (
                         f"{project['folder']}/{SUMMARY} · 사용자 설명")}
@@ -440,7 +449,7 @@ class Manager:
         else:
             file_note = "수정 파일 · 로컬 파일 변경 없음"
         sheet_note = "Google Sheets 목록과 이력에 반영했습니다." if sheet_ok else "Google Sheets 반영은 재시도 대기 중입니다."
-        return f"{project['name']} ({project['id']})\n{file_note}\n변경 내용 · {data['change']}\n{sheet_note}"
+        return f"{project['name']} ({project.get('display_id', project['id'])})\n{file_note}\n변경 내용 · {data['change']}\n{sheet_note}"
 
     def apply_local(self, key, data):
         if self.store.operation(key)["local_done"]:

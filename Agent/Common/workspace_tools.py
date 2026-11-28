@@ -93,7 +93,7 @@ def codex_args(write, *, notion_fetch_only=False):
     return args
 
 
-def notion_page_text(process, page_id):
+def notion_page_document(process, page_id):
     if process.returncode:
         return None
     for line in process.stdout.splitlines():
@@ -110,10 +110,17 @@ def notion_page_text(process, page_id):
                 continue
             content = re.search(r"(?:^|\n)<content>\s*\n(.*?)\n</content>\s*\n</page>\s*$", page["text"], re.DOTALL)
             if content and 0 < len(content[1].strip()) <= 100_000:
-                return re.sub(r"\\([\\`*_{}\[\]()#+.!|>\-])", r"\1", content[1]).strip()
+                body = re.sub(r"\\([\\`*_{}\[\]()#+.!|>\-])", r"\1", content[1]).strip()
+                name = page.get("title")
+                return (name.strip() if isinstance(name, str) and name.strip() else "Notion 사전자료", body)
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
     return None
+
+
+def notion_page_text(process, page_id):
+    document = notion_page_document(process, page_id)
+    return document[1] if document else None
 
 
 def run_codex(role, request, materials, write):

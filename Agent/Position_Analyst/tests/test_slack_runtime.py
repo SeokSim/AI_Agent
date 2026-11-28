@@ -16,6 +16,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from slack_sdk.errors import SlackApiError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from Agent.Common.slack_reply import title_link
 from Agent.Position_Analyst.codex_model import (HEADINGS, CodexAnalyst, model_environment, project_summaries,
                                               render, select_history, split_message)
 from Agent.Position_Analyst.evidence import EvidenceError, PublicHTTPS, collect, extract, fetch
@@ -28,6 +29,12 @@ ROOT = "1900000000.000001"
 OTHER = "1900000000.000002"
 FOLLOWUP = "1900000000.000003"
 CHECKED_AT = "2026-11-28T06:00:00+09:00"
+SLACK_SITE = "https://" + "fixture.slack.com"
+
+
+def message_url(ts, thread=None):
+    path = f"{SLACK_SITE}/archives/{SCOPE['channel_id']}/p{ts.replace('.', '')}"
+    return path if thread is None else f"{path}?thread_ts={thread}&cid={SCOPE['channel_id']}"
 
 
 def event(ts=ROOT, text="첫 제안", thread=None, files=None):
@@ -48,6 +55,8 @@ class MockSlack:
     def __init__(self):
         self.posts = []
         self.failure = None
+        self.chat_getPermalink = Mock(side_effect=lambda *, channel, message_ts: {
+            "ok": True, "channel": channel, "permalink": message_url(message_ts)})
 
     def chat_postMessage(self, **kwargs):
         if self.failure:
@@ -117,6 +126,45 @@ class SlackFlowTests(unittest.TestCase):
         self.assertCountEqual([x["role"] for x in self.model.analyze.call_args.args[3]], ["A", "B"])
         self.assertEqual(self.slack.posts[-1]["text"].count("4. 프로젝트 기획·실행 코치에 전달"), 2)
 
+    def test_request_citation_uses_exact_reply_and_preserves_other_sources(self):
+        other = message_url(OTHER)
+        brief = "https://example.org/brief"
+        self.service.receive(event(ts=FOLLOWUP, thread=ROOT))
+        verified = message_url(FOLLOWUP, ROOT)
+        self.slack.chat_getPermalink.side_effect = None
+        self.slack.chat_getPermalink.return_value = {"ok": True, "channel": "C123", "permalink": verified}
+        wrong = "https://" + "slack.com/archives/"
+        self.model.analyze.return_value = {
+            "project_reply": f"[Slack 요청 메시지]({wrong})의 [요청 원문]({brief})입니다. 빈 주소 {wrong}",
+            "cases": answer(summary=f"<{message_url(ROOT)}|요청 원문>과 [이전 논의]({other})를 확인했습니다.",
+                            coach=f"[원문]({wrong}) / <{wrong}|참고>")["cases"]}
+        self.service.analyze_next()
+        self.store.recover()
+        self.drain()
+        self.slack.chat_getPermalink.assert_called_once_with(channel="C123", message_ts=FOLLOWUP)
+        post = self.slack.posts[-1]
+        self.assertEqual(post["thread_ts"], ROOT)
+        self.assertNotIn(wrong, post["text"])
+        self.assertNotIn(message_url(ROOT), post["text"])
+        elements = post["blocks"][0]["elements"][0]["elements"]
+        self.assertCountEqual([(x["text"], x["url"]) for x in elements if x["type"] == "link"],
+                              [("이전 논의", other), ("요청 원문", brief), ("Slack 요청 메시지", verified)])
+
+    def test_unavailable_or_mismatched_permalink_does_not_block_analysis(self):
+        self.slack.chat_getPermalink.side_effect = [
+            TimeoutError(), {"ok": True, "channel": "C123", "permalink": message_url(ROOT)},
+            {"ok": True, "channel": "C123", "permalink": message_url(OTHER, FOLLOWUP)}]
+        self.model.analyze.return_value = {"cases": [], "project_reply":
+            f"[Slack 요청 메시지]({message_url(ROOT)})에 있는 사항을 검토했습니다."}
+        for ts in (ROOT, FOLLOWUP, OTHER):
+            self.service.receive(event(ts=ts, thread=ROOT))
+            self.service.analyze_next()
+            self.drain()
+            body = self.slack.posts[-1]["text"]
+            self.assertIn("검토했습니다.", body)
+            self.assertIn("링크를 확인하지 못했습니다", body)
+            self.assertNotIn("https://", body)
+
     def test_status_can_answer_during_analysis_without_model(self):
         self.service.receive(event())
         request = self.store.next_request("analysis")
@@ -161,8 +209,11 @@ class SlackFlowTests(unittest.TestCase):
         self.store.recover()
         self.drain()
         blocks = [x["text"] for x in self.slack.posts[2:]]
-        self.assertEqual(blocks, split_message(render(analysis)))
-        self.assertEqual("".join(part.partition("\n")[2] for part in blocks), render(analysis))
+        expected = render(analysis) + "\n\n" + title_link("Slack 요청 메시지", message_url(ROOT))
+        self.assertEqual(blocks, split_message(expected))
+        self.assertEqual("".join(part.partition("\n")[2] for part in blocks), expected)
+        self.assertTrue(blocks[-1].endswith(title_link("Slack 요청 메시지", message_url(ROOT))))
+        self.slack.chat_getPermalink.assert_called_once_with(channel="C123", message_ts=ROOT)
         self.assertTrue(all(len(block) <= 3500 for block in blocks))
 
     def test_ambiguous_post_waits_for_confirmation_then_preserves_order(self):
@@ -295,7 +346,7 @@ class InputTests(unittest.TestCase):
                    return_value=[(socket.AF_INET, 0, 0, "", ("127.0.0.1", 443))]):
             with self.assertRaises(EvidenceError):
                 PublicHTTPS("localhost", timeout=1).connect()
-        with patch.dict(os.environ, {"POSITION_SLACK_BOT_TOKEN": "fake", "SLACK_BOT_TOKEN": "another"}):
+        with patch.dict(os.environ, {"POSITION_SLACK_BOT_TOKEN": "fake", "SLACK_BOT_TOKEN": "fake-other"}):
             self.assertNotIn("POSITION_SLACK_BOT_TOKEN", model_environment())
             self.assertNotIn("SLACK_BOT_TOKEN", model_environment())
 
@@ -349,7 +400,8 @@ class InputTests(unittest.TestCase):
         client.bots_info.return_value = {"bot": {"app_id": "A123", "user_id": "U456"}}
         client.conversations_info.return_value = {"channel": {"name": "position-analyst", "is_private": True}}
         client.conversations_members.return_value = {"members": ["U123", "U456"]}
-        with patch.dict(os.environ, {"POSITION_SLACK_BOT_TOKEN": "xoxb-fake", "POSITION_SLACK_APP_TOKEN": "xapp-fake"}), \
+        dummy_bot, dummy_app = "xoxb-fake", "xapp-fake"
+        with patch.dict(os.environ, {"POSITION_SLACK_BOT_TOKEN": dummy_bot, "POSITION_SLACK_APP_TOKEN": dummy_app}), \
                 patch("slack_sdk.WebClient", return_value=client):
             _, _, _, scope = identify(SCOPE)
             self.assertEqual(scope["bot_user_id"], "U456")

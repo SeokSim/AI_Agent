@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import re
+from uuid import UUID
 
 
 CHANGE = "records_change_v1"
@@ -81,7 +82,7 @@ def requires_review(path, kind):
                              "pyproject.toml", "package.json", "setup.py", "setup.cfg", "contracts.py",
                              "settings.example.toml", "config.example.toml",
                              "makefile", "dockerfile"}
-            or parts[-1].endswith((".ps1", ".bat", ".cmd", ".sh", ".exe", ".dll"))
+            or parts[-1].endswith((".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".sh", ".exe", ".dll"))
             or bool(re.search(r"(permission|access[_-]?control|auth|entry[_-]?point|bootstrap|policy)", parts[-1])))
 
 
@@ -123,6 +124,8 @@ class ChangeHistory:
     channel: str
     name: str
     senders: dict
+    notion_data_source_id: str | None = None
+    handbook_data_source_id: str | None = None
 
     @property
     def version(self):
@@ -138,7 +141,15 @@ class ChangeHistory:
             raise ValueError("변경 전용 채널의 허용 발신 봇을 확인하세요.")
         if any(sender.role.casefold() == "records_coordinator" for sender in senders.values()):
             raise ValueError("변경 전용 채널에는 기록 담당 외의 발신 역할을 등록하세요.")
-        return cls(item["channel_id"], item["channel_name"], senders)
+        source = item.get("notion_data_source_id")
+        handbook = item.get("handbook_data_source_id")
+        uuid_pattern = r"[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+        if any(value is not None and not fits(uuid_pattern, value) for value in (source, handbook)):
+            raise ValueError("역할 지침 보드와 변경 이력의 Notion 데이터 원본 ID를 확인하세요.")
+        if handbook and (not source or UUID(handbook) == UUID(source)):
+            raise ValueError("역할 지침 보드와 변경 이력은 각각의 데이터 원본을 지정하세요.")
+        return cls(item["channel_id"], item["channel_name"], senders,
+                   str(UUID(source)) if source else None, str(UUID(handbook)) if handbook else None)
 
 
 def valid_lead_identity(binding, senders):
@@ -228,6 +239,8 @@ class Change:
 
     @classmethod
     def parse(cls, data, sender):
+        if isinstance(data, dict) and data.get("destination") == "restricted":
+            return RestrictedChange.parse(data, sender)
         fields = {"id", "role", "base", "source", "paths", "summary", "verification", "reviewed_for_private_data"}
         if not isinstance(data, dict) or fields - data.keys() or data.keys() - fields - {"test", "thread_ts"}:
             raise Review("변경 ID, 역할, 기준·원본 커밋, 경로, 요약, 검증과 개인정보 점검 여부를 확인해 주세요.")
@@ -257,3 +270,29 @@ class Change:
             paths[path] = kind
         return cls(data["source"], data["base"], data["id"], paths, data["role"], data["summary"],
                    data["verification"], data.get("test", False))
+
+
+@dataclass(frozen=True)
+class RestrictedChange:
+    """Slack only carries a receipt; file identities and resource links stay in the local manifest."""
+
+    id: str
+    role: str
+    summary: str
+    verification: str
+    manifest_hash: str
+    test: bool = False
+
+    @property
+    def version(self):
+        return digest(vars(self))
+
+    @classmethod
+    def parse(cls, data, sender):
+        fields = {"id", "role", "summary", "verification", "manifest_hash", "destination", "reviewed_for_private_data"}
+        if (set(data) != fields or data["role"] != sender.role or data["reviewed_for_private_data"] is not True
+                or not fits(r"[0-9a-f]{64}", data["manifest_hash"])
+                or data["id"] != f"{sender.role}-{data['manifest_hash'][:24]}"
+                or not line(data["summary"], 400) or not line(data["verification"], 600)):
+            raise Review("제한 자료 통지의 발신 역할, 변경 번호, 요약 및 로컬 인계를 확인하세요.")
+        return cls(data["id"], sender.role, data["summary"], data["verification"], data["manifest_hash"])

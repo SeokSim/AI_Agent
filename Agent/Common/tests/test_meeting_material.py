@@ -1,6 +1,9 @@
 import unittest
+import json
+from types import SimpleNamespace
 
 from Agent.Common.meeting_material import write_paper
+from Agent.Common.workspace_tools import notion_page_document, notion_page_text
 
 
 class MeetingMaterialTest(unittest.TestCase):
@@ -36,3 +39,25 @@ class MeetingMaterialTest(unittest.TestCase):
         for kind in ("delivery", "source_material"):
             with self.subTest(kind=kind), self.assertRaisesRegex(RuntimeError, "외부 자료"):
                 self.paper([{"kind": kind, "detail": "추가 항목"}], source=0)
+
+    def test_verified_source_title_is_linked_with_its_finding_and_reply_permalink_is_omitted(self):
+        page = "https://app.notion.com/p/" + "a"*32
+        sources = [dict(self.sources[0], url="https://app.slack.com/archives/C1/p1234567890123456"),
+                   dict(self.sources[1], kind="notion", url=page, name="인계 운영 기준")]
+        def generate(*args):
+            return {"topic": "인계", "heading": "대조 방법", "summary": "수신자가 대조합니다.", "body": "자료를 비교했습니다.",
+                    "gaps": [], "evidence": [{"source": 0, "quote": "검토", "basis": "요청 범위를 확인했습니다."},
+                                             {"source": 1, "quote": "버전을 대조", "basis": "수신자가 버전을 대조해야 합니다."}]}
+        body = write_paper("Agent_Builder", "material", sources, "인계 조건", generate)["body"]
+        self.assertIn(f"<{page}|인계 운영 기준> — 수신자가 버전을 대조", body)
+        self.assertNotIn("slack.com", body)
+
+    def test_source_title_and_body_are_from_the_same_verified_fetch(self):
+        page = {"id": "doc", "metadata": {"type": "page"}, "title": "인계 운영 기준",
+                "text": "<content>\n검토 본문\n</content>\n</page>"}
+        item = {"type": "mcp_tool_call", "server": "codex_apps", "tool": "notion.fetch", "status": "completed",
+                "arguments": {"id": "doc"}, "result": {"structured_content": page}}
+        process = SimpleNamespace(returncode=0, stdout=json.dumps({"type": "item.completed", "item": item}))
+        self.assertEqual(notion_page_document(process, "doc"), ("인계 운영 기준", "검토 본문"))
+        self.assertEqual(notion_page_text(process, "doc"), "검토 본문")
+        self.assertIsNone(notion_page_document(process, "다른 문서"))

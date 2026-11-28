@@ -9,8 +9,10 @@ import time
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Common.workspace_tools import WorkspaceTools
 
-from .contracts import CHANGE, COMMIT_URL, QUESTION, SHA, TS, Change, Review, Uncertain, digest, fits, line
+from .change_history import history_row, read_private, save_notion_row
+from .contracts import CHANGE, COMMIT_URL, QUESTION, SHA, TS, Change, RestrictedChange, Review, Uncertain, digest, fits, line, requires_review
 from .git_records import safe_text
+from .history_body import change_body
 from .lead_records import LeadRecords, REQUEST, slack_app
 from .meetings import Meetings, metadata, permalink
 
@@ -22,6 +24,11 @@ KST = timezone(timedelta(hours=9))
 
 def git_confirmed(state):
     return state.get("pushed") is True and fits(SHA, state.get("sha"))
+
+
+def recorded(state):
+    return bool(state.get("completed") and (git_confirmed(state) or state.get("restricted"))
+                and (not state.get("history_notion_source") or state.get("notion_verified")))
 
 
 class Slack:
@@ -268,6 +275,10 @@ class Worker:
         sender = (history.senders if history else self.scope.senders)[event["bot_id"]]
         data = metadata(event)[1]
         change = Change.parse(data, sender)
+        safe_text(change.summary)
+        safe_text(change.verification)
+        if isinstance(change, RestrictedChange) and not (history and history.notion_data_source_id):
+            raise Review("제한 기록에 승인된 변경 이력 원본이 필요합니다.")
         if data.get("thread_ts", thread) != thread:
             raise Review("통지에 명시된 스레드와 Slack의 실제 스레드가 다릅니다.")
         current = self.store.get("change", change.id)
@@ -276,7 +287,7 @@ class Worker:
                 raise Review(f"{change.id} · 같은 ID의 다른 변경 버전 또는 범위입니다. 담당 역할이 변경 ID를 확인해 주세요.")
             if current["thread"] != thread or current.get("channel", self.slack.channel) != channel:
                 self.status_change(change.id, current, thread, event_id, channel)
-            elif current.get("completed") and git_confirmed(current):
+            elif recorded(current):
                 self.complete_change(change, current)
             elif current.get("event") == event_id:
                 self.run_change(change.id, current)
@@ -286,14 +297,22 @@ class Worker:
                    "slack_url": permalink(channel, event["ts"]), "received": received}
         if history:
             current.update(channel=channel, history_scope=history.version)
+            if history.notion_data_source_id:
+                current["history_notion_source"] = history.notion_data_source_id
+            if getattr(history, "handbook_data_source_id", None):
+                current["history_handbook_source"] = history.handbook_data_source_id
+        if isinstance(change, RestrictedChange):
+            current["restricted"] = True
         self.store.put("change", change.id, current)
         self.run_change(change.id, current)
 
     def complete_change(self, change, state):
         label = "[시험] " if change.test else ""
         channel = state.get("channel", self.slack.channel)
+        git_line = "" if state.get("restricted") else f"{COMMIT_URL}{state['sha']}\n"
+        notion_line = "\nNotion : 변경 이력 확인" if state.get("notion_verified") else ""
         self.notify(state["thread"], f"complete:{change.id}",
-                    f"✅ {label}{change.id} · 기록 완료\n{COMMIT_URL}{state['sha']}\nSheets : {state['row']}행",
+                    f"✅ [기록 완료] {label}{change.summary}\n{git_line}Sheets : {state['row']}행{notion_line}",
                     channel=channel, mark_ts=state["notice_ts"] if self.history_for(channel) else None)
 
     def run_change(self, key, state, approval=None):
@@ -303,16 +322,45 @@ class Worker:
         history = self.history_for(channel)
         if channel != self.slack.channel and (not history or history.version != state.get("history_scope")):
             raise Review("변경 전용 채널의 승인 범위가 달라졌습니다. 현재 대상을 다시 확인해 주세요.")
-        change = Change.parse(state["notice"], (history.senders if history else self.scope.senders)[state["bot"]])
+        sender = (history.senders if history else self.scope.senders)[state["bot"]]
+        change = Change.parse(state["notice"], sender)
         if state["version"] != change.version:
             raise Review("저장된 변경 버전이 다릅니다. 담당 역할이 확인해 주세요.")
-        if state.get("completed") and git_confirmed(state):
+        if recorded(state):
             self.complete_change(change, state)
             return
         try:
             if history:
                 self.slack.check_change_history(history)
-            if not git_confirmed(state):
+            source = state.get("history_notion_source")
+            if source and (not history or history.notion_data_source_id != source):
+                raise Review("처음 승인된 Notion 변경 이력 원본과 현재 설정이 다릅니다.")
+            handbook = state.get("history_handbook_source")
+            if handbook and (not source or handbook != getattr(history, "handbook_data_source_id", None)):
+                raise Review("처음 접수한 역할 지침 보드와 현재 설정이 다릅니다.")
+            restricted = isinstance(change, RestrictedChange)
+            if restricted:
+                if not source or not state.get("restricted"):
+                    raise Review("제한 자료의 승인된 저장 대상을 확인하세요.")
+                entries = read_private(self.git.shared, sender, change)
+                paths = {entry["path"]: entry["kind"] for entry in entries}
+                if any(requires_review(path, kind) for path, kind in paths.items()) and not state.get("restricted_approved"):
+                    expected = digest([change.version, source])[:24]
+                    if approval != expected or state.get("approval") != expected:
+                        state.update(approval=expected, status="승인 대기")
+                        self.store.put("change", key, state)
+                        self.notify(state["thread"], f"approval:{key}:{expected}",
+                                    f"[승인 대기건] {change.summary}\n제한 이력에 변경 {len(paths)}건을 기록합니다.\n"
+                                    f"같은 스레드에 ‘승인 {key} {expected}’을 보내 주세요.", channel=channel)
+                        return
+                    state["restricted_approved"] = True
+                links = list(dict.fromkeys(link for item in entries for link in item["links"]))
+                details = "\n".join([change.summary, *(f"{kind} {path}" for path, kind in paths.items()), *links])
+                if len(details) > 40000:
+                    raise Review("제한 자료의 참조가 한 이력 행의 범위를 초과했습니다. 변경을 분리하세요.")
+                state.update(summary=change.summary, status="시트 기록 대기")
+                self.store.put("change", key, state)
+            elif not git_confirmed(state):
                 with self.git.prepare(change) as (work, plan, blobs):
                     if plan.approval and (not state.get("approval") == plan.approval or approval != plan.approval):
                         state.update(approval=plan.approval, status="승인 대기")
@@ -320,7 +368,7 @@ class Worker:
                         impacts = "\n".join(f"• {path} ({change.paths[path]}) · +{added} / -{removed}"
                                             for stat in plan.impacts for added, removed, path in [stat.split("\t", 2)])
                         self.notify(state["thread"], f"approval:{key}:{plan.approval}",
-                                    f"{key} · 승인 대기\n{change.summary}\n원본 {COMMIT_URL}{change.source}\n"
+                                    f"[승인 대기건] {change.summary}\n원본 {COMMIT_URL}{change.source}\n"
                                     f"검토 브랜치 {self.scope.review_branch} · 기준 {plan.head}\n{impacts}\n"
                                     f"이 버전을 승인하려면 같은 스레드에 ‘승인 {key} {plan.approval}’을 보내 주세요.",
                                     channel=channel)
@@ -337,37 +385,80 @@ class Worker:
                     state.update(sha=sha, status="시트 기록 대기", pushed=True, completed=False)
                     self.store.put("change", key, state)
             stamp = datetime.fromisoformat(state["received"]).astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
-            values = [stamp, change.role, state["summary"], "기록 완료", COMMIT_URL + state["sha"], key]
+            if not restricted:
+                paths = change.paths
+                details = "\n".join([state["summary"], *(f"{kind} {path}" for path, kind in paths.items())])
+            values = [stamp, change.role, details if restricted else state["summary"], "시트 반영" if source else "기록 완료",
+                      state["slack_url"] if restricted else COMMIT_URL + state["sha"], key]
             row, ready = self.sheets.locate(values, state.get("row"), self.store.minimum_sheet_row(self.scope.version))
             state["row"] = row
             self.store.put("change", key, state)
             if not ready:
                 state["row"] = self.sheets.write(row, values)
+            if source:
+                state.update(sheet_verified=True, status="Notion 기록 대기")
+                self.store.put("change", key, state)
+                properties = history_row(change, stamp, paths)
+                body = change_body(self.git, change, state.get("sha"), entries if restricted else None)
+                save_notion_row(self.meetings.notion, source, key, properties, state,
+                                lambda: self.store.put("change", key, state), body=body, legacy_details=details,
+                                verification=change.verification)
+                if handbook and not restricted:
+                    from .role_handbook import sync_changed_guides
+                    with self.git.confirmed_objects(state["sha"]) as repo:
+                        sync_changed_guides(self.meetings.notion, handbook, repo, state["sha"], change.paths)
             state.update(completed=True, status="기록 완료")
             state.pop("error", None)
             self.store.put("change", key, state)
             self.complete_change(change, state)
         except Exception as error:
-            pushed = git_confirmed(state)
-            status = "시트 기록 대기" if pushed else ("확인 필요" if isinstance(error, Review) else "Git 기록 대기")
+            pushed = git_confirmed(state) or state.get("restricted")
+            status = ("Notion 기록 대기" if state.get("sheet_verified") else "시트 기록 대기" if pushed
+                      else "확인 필요" if isinstance(error, Review) else "Git 기록 대기")
             text = str(error) if isinstance(error, Review) else (
+                "Notion 이력을 다시 확인합니다." if state.get("sheet_verified") else
                 "Sheets 기록을 재확인할 수 있습니다." if pushed else "Git 또는 모델 실행을 재확인할 수 있습니다.")
             state.update(status=status, error=type(error).__name__)
             self.store.put("change", key, state)
             LOG.warning("Change %s pending (%s)", key, type(error).__name__)
+            recovery = (f"\nNotion에서 이력이 없음을 직접 확인했다면 이 스레드에 ‘Notion 이력 미생성 확인’을 보내 주세요."
+                        if state.get("notion_creating") and not state.get("notion_page") else "")
+            if state.get("body_pending"):
+                recovery = "\nNotion에 마지막 본문 묶음이 추가되지 않았음을 확인했다면 이 스레드에 ‘Notion 본문 미작성 확인’을 보내 주세요."
             self.notify(state["thread"], f"pending:{key}:{status}:{text}",
-                        f"{key} · {status}\n{text}\n같은 스레드에서 ‘재시도 {key}’로 이어갈 수 있습니다.", channel=channel)
+                        f"{key} · {status}\n{text}\n같은 스레드에서 ‘재시도 {key}’로 이어갈 수 있습니다.{recovery}", channel=channel)
 
     def status_change(self, key, state, thread, event_id, channel):
         if thread != state["thread"] or channel != state.get("channel", self.slack.channel):
             self.notify(thread, "origin:" + event_id, f"{key} · 원래 스레드에서 확인해 주세요.\n{state['slack_url']}", channel=channel)
         else:
             status = state.get("status", "접수")
-            if status == "기록 완료" and not git_confirmed(state):
+            if status == "기록 완료" and not recorded(state):
                 status = "Git 기록 대기"
             self.notify(thread, "status:" + event_id, f"{key} · {status}", channel=channel)
 
     def user_change(self, text, thread, event_id, channel):
+        if text == "Notion 본문 미작성 확인" and self.history_for(channel):
+            pending = [(key, state) for key, state in self.store.states("change")
+                       if state.get("channel") == channel and state["thread"] == thread
+                       and state["scope"] == self.scope.version and state.get("body_pending")]
+            if len(pending) == 1:
+                key, state = pending[0]
+                state["body_absence_confirmed"] = True
+                self.store.put("change", key, state)
+                self.run_change(key, state)
+            return True
+        if text == "Notion 이력 미생성 확인" and self.history_for(channel):
+            pending = [(key, state) for key, state in self.store.states("change")
+                       if state.get("channel") == channel and state["thread"] == thread
+                       and state["scope"] == self.scope.version and state.get("notion_creating")
+                       and not state.get("notion_page")]
+            if len(pending) == 1:
+                key, state = pending[0]
+                state.pop("notion_creating")
+                self.store.put("change", key, state)
+                self.run_change(key, state)
+            return True
         if text == "답글 미전송 확인":
             for key, reply in self.store.states("reply"):
                 if (reply["scope"] == self.scope.version and reply["thread"] == thread
@@ -385,7 +476,7 @@ class Worker:
             raise Review(f"{key} · 접수한 변경 ID를 확인해 주세요.")
         history = self.history_for(channel)
         completed_in_previous_scope = (history and history.version != state.get("history_scope")
-                                       and state.get("completed") and git_confirmed(state))
+                                       and recorded(state))
         if (action == "상태" or completed_in_previous_scope or thread != state["thread"]
                 or channel != state.get("channel", self.slack.channel)):
             self.status_change(key, state, thread, event_id, channel)

@@ -9,17 +9,70 @@ import sqlite3
 import time
 
 from Agent.Records_Coordinator.contracts import Review, Uncertain
-from Agent.Records_Coordinator.meetings import permalink
-from Agent.Records_Coordinator.notion import DiscussionPage, save_managed_page
+from Agent.Records_Coordinator.meetings import permalink, reader_text
+from Agent.Records_Coordinator.notion import DiscussionPage, paragraph, save_managed_page, stored_text
 
 
 DEFAULT_QUEUE = Path(__file__).resolve().parent / ".runtime" / "meeting-documents.sqlite3"
 
 
 def document_text(value):
-    value = re.sub(r"(?m)^#{1,6}\s+", "", value)
+    value = re.sub(r"(?m)^#{1,6}\s+", "", reader_text(value))
+    value = re.sub(r"slackMessage://app\.slack\.com/[^\s<>|)]+", "Slack 원문", value)
     value = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", value)
     return re.sub(r"(?m)^[-*] ", "• ", value)
+
+
+def section_title(entry):
+    return entry["role"] + " · " + " ".join(entry["heading"].split())
+
+
+def save_section(notion, state, key, entry, checkpoint):
+    """A returned or reconciled block ID is the durable link to this submission."""
+    anchors = state.setdefault("sections", {})
+    if key in anchors:
+        return
+    heading = section_title(entry)
+    content = heading + "\n" + document_text(entry["body"])
+    page_id = state["page"]
+
+    def matches():
+        used = set(anchors.values())
+        return [block["id"] for block in notion.children(page_id)
+                if block.get("type") == "paragraph" and block["id"] not in used and stored_text(block) == content]
+
+    if not state.get("adding_section"):
+        if matches():
+            raise Review("같은 내용의 미등록 문단이 있습니다. 기존 역할 자료를 확인해 주세요.")
+        block = paragraph(document_text(entry["body"]))
+        block["paragraph"]["rich_text"].insert(0, {"type": "text", "text": {"content": heading + "\n"},
+                                                  "annotations": {"bold": True}})
+        if len(block["paragraph"]["rich_text"]) > 100:
+            raise Review("역할 자료가 한 문단의 저장 범위를 초과했습니다.")
+        # The full entry and intent are durable before a request can reach Notion.
+        state["adding_section"] = key
+        checkpoint()
+        try:
+            notion.request("PATCH", f"blocks/{page_id}/children", {"children": [block]})
+        except (Review, RuntimeError) as error:
+            if not isinstance(error, Uncertain):
+                state.pop("adding_section")
+                checkpoint()
+            raise
+    if state["adding_section"] != key:
+        raise Uncertain("이전 역할 자료의 저장 결과를 확인하고 있습니다.")
+    ids = matches()
+    if not ids:
+        raise Uncertain("Notion에서 제출한 역할 자료를 다시 확인해야 합니다.")
+    if len(ids) > 1:
+        raise Review("동일한 역할 자료 문단이 여러 개입니다. 원본을 확인해 주세요.")
+    anchors[key] = ids[0]
+    state.pop("adding_section")
+    checkpoint()
+
+
+def section_url(state, key):
+    return state["url"].split("#", 1)[0] + "#" + state["sections"][key].replace("-", "")
 
 
 class MeetingDocuments:
@@ -106,25 +159,38 @@ class MeetingDocuments:
             page = DiscussionPage(notion, title, source, state)
             def save():
                 save_managed_page(page, source, title, state["content"], state, checkpoint)
-            if state.get("creating") or state.get("attempted_update"):
-                save()
+            initial = title + "\n\n회의 원문\n" + source
+            if state.get("written") and not state.get("entries") and state.get("content") != initial:
+                raise Review("기존 회의 본문과 제출 내역을 대조할 수 없습니다. 원문을 확인해 주세요.")
+            state.setdefault("content", initial)
+            # Verify the previous managed text before migrating or appending role blocks.
+            save()
             entries = state.setdefault("entries", {})
             entries[row["id"]] = {"role": row["role"], "ts": row["ts"], **doc}
-            ordered = sorted(entries.values(), key=lambda entry: (entry["ts"], entry["role"]))
-            minutes = [entry for entry in ordered if entry["kind"] == "minutes"]
+            ordered = sorted(entries, key=lambda key: (entries[key]["ts"], entries[key]["role"]))
+            pending = state.get("adding_section")
+            if pending:
+                save_section(notion, state, pending, entries[pending], checkpoint)
+            for key in ordered:
+                save_section(notion, state, key, entries[key], checkpoint)
+            block_ids = {block["id"] for block in notion.children(state["page"])}
+            if not set(state["sections"].values()) <= block_ids:
+                raise Review("기존 역할 자료 문단을 찾지 못했습니다. 이동 또는 삭제 여부를 확인해 주세요.")
+            minutes = [key for key in ordered if entries[key]["kind"] == "minutes"]
             sections = [title]
             if minutes:
-                sections.extend(["회의 정리", document_text(minutes[-1]["body"])])
-            notes = [entry for entry in ordered if entry["kind"] != "minutes"]
-            if notes:
-                sections.append("역할별 검토 자료")
-            for note in notes:
-                sections.append(f"{note['role']} · {note['heading']}\n{document_text(note['body'])}")
+                latest = entries[minutes[-1]]
+                sections.extend(["회의 정리", document_text(latest.get("summary") or latest["heading"])])
+            sections.append("역할별 검토 자료")
+            for key in ordered:
+                entry = entries[key]
+                label = section_title(entry).translate(str.maketrans({"|": "·", "<": "〈", ">": "〉"}))[:230]
+                sections.append(f"<{section_url(state, key)}|{label}>")
             state["content"] = "\n\n".join(sections) + "\n\n회의 원문\n" + source
             save()
             with self.db() as db:
                 db.execute("UPDATE submissions SET state='saved',url=?,title=?,error='' WHERE id=?",
-                           (state["url"], title, row["id"]))
+                           (section_url(state, row["id"]), section_title(entries[row["id"]]), row["id"]))
         except Review as error:
             with self.db() as db:
                 db.execute("UPDATE submissions SET state='blocked',error=? WHERE id=?", (str(error), row["id"]))
@@ -133,8 +199,8 @@ class MeetingDocuments:
             message = ("Notion의 저장 결과를 확인하고 있습니다." if isinstance(error, Uncertain)
                        else "Notion 연결이 지연되어 저장을 다시 확인합니다.")
             with self.db() as db:
-                if isinstance(error, Uncertain) and state.get("creating") and row["attempts"] >= 5:
-                    message = "Notion에서 동명의 페이지 생성 여부를 확인해야 합니다. 회의록 상위 페이지에서 제목을 확인해 주세요."
+                if isinstance(error, Uncertain) and (state.get("creating") or state.get("adding_section")) and row["attempts"] >= 5:
+                    message = "Notion의 회의 페이지 또는 역할 자료 생성 여부를 확인해야 합니다."
                     db.execute("UPDATE submissions SET state='blocked',error=? WHERE id=?", (message, row["id"]))
                 else:
                     db.execute("UPDATE submissions SET attempts=attempts+1,due=?,error=? WHERE id=?",

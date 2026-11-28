@@ -193,11 +193,14 @@ class LeadRecordsTests(unittest.TestCase):
     def test_formal_page_keeps_the_discussion_and_does_not_promote_a_suggestion_to_a_decision(self):
         self.slack.add({"ts": ts(6), "thread_ts": ROOT, "user": "UOWNER",
                         "text": "시간이 한 시간이라면 범위를 줄이는 방법도 검토해 보자."})
+        self.slack.add({"ts": ts(7), "thread_ts": ROOT, "user": "UOWNER",
+                        "text": "`결정 Q-9999-1 A`"})
         self.worker.intake(self.add_handoff(1))
         self.worker.process()
         content = next(iter(self.notion.pages.values()))[3]
         self.assertIn("의견과 근거", content)
         self.assertIn("시간이 한 시간이라면", content)
+        self.assertNotIn("Q-9999-1", content)
         self.assertIn("v1 · 첫 선택", content.split("확정 결정\n", 1)[1])
         self.assertNotIn("검토해 보자", content.split("확정 결정\n", 1)[1])
 

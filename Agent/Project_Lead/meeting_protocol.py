@@ -137,7 +137,12 @@ def project_proposal(text, owner):
 
 
 def agenda_spec(text, approved, source):
-    head, data = fields(text, ("목표", "결정", "역할", "제약", "자료", "사전자료", "선택지", "질문"), ("질문",))
+    from Agent.Common.display_numbers import AGENDA_KINDS
+
+    head, data = fields(text, ("목표", "결정", "역할", "제약", "자료", "사전자료", "선택지", "질문", "분류"), ("질문",))
+    kind = data.get("분류", "프로젝트 검토")
+    if kind not in AGENDA_KINDS:
+        raise MeetingInput("안건 분류는 " + ", ".join(AGENDA_KINDS) + " 중에서 선택해 주세요.")
     title = head.removeprefix("회의 ").strip()
     if not is_text(title, 140) or not all(data.get(x) for x in ("목표", "결정")):
         raise MeetingInput("회의 <안건 제목>으로 시작하고 목표와 결정 항목을 입력해 주세요.")
@@ -169,7 +174,7 @@ def agenda_spec(text, approved, source):
         if not ready:
             raise MeetingInput("서로 기다리는 역할의 선행 조건을 수정해 주세요.")
         seen.update(ready)
-    return {"title": title, "goal": data["목표"], "decision": data["결정"], "constraints": constraints,
+    return {"title": title, "kind": AGENDA_KINDS[kind], "goal": data["목표"], "decision": data["결정"], "constraints": constraints,
             "pre_read": pre_read,
             "tasks": tasks, "options": options_for(data.get("선택지", "제안한 범위로 진행 | 범위를 줄여 진행 | 보류"))}
 

@@ -8,7 +8,7 @@ from Agent.Common.slack_reply import title_link
 
 from .contracts import IDENTIFIER, QUESTION, TS, Review, Uncertain, digest, fits, line
 from .lead_approvals import ApprovedProject
-from .meetings import metadata, permalink
+from .meetings import metadata, reader_text
 from .notion import save_managed_page
 
 
@@ -166,11 +166,11 @@ class LeadRecords:
                     continue
                 author = member.role
             elif (message.get("user") == user and not slack_app(message) and not message.get("bot_id")
-                  and not re.match(r"^(결정|보류|수정|재개)\s+Q-|^회의 (상태|종합)$", text)):
+                  and not re.match(r"^(결정|보류|수정|재개)\s+Q-|^회의 (상태|종합)$", text.strip(" `*_"))):
                 author = "사용자"
             else:
                 continue
-            notes.append(f"• {author} · {text}\n  {permalink(channel, stamp)}")
+            notes.append(f"• {author} · {reader_text(text)}")
         return title, notes, {"confirmed": confirmed, "question": question_data["question"],
                        "decision_ts": decision_ts, "decision_url": data["decision_url"],
                        "question_url": data["question_url"]}
@@ -178,13 +178,12 @@ class LeadRecords:
     def render(self, key, title, data, versions, notes):
         current = max(map(int, versions))
         latest = versions[str(current)]
-        history = [f"• v{n} · {entry['confirmed']}\n  결정 {entry['decision_url']}\n  질문 {entry['question_url']}"
+        history = [f"• v{n} · {reader_text(entry['confirmed'])}"
                    for n, entry in sorted(versions.items(), key=lambda pair: int(pair[0]))]
-        discussion = "\n\n의견과 근거\n" + "\n".join(notes) if notes else ""
-        return (f"회의록 식별자 {key}\n\n안건\n{title}\n{data['thread_url']}\n\n핵심 요약\n"
-                f"‘{latest['question']}’에 대해 사용자가 ‘{latest['confirmed']}’로 정했습니다."
-                f"{discussion}\n\n확정 결정\nv{current} · "
-                f"{latest['confirmed']}\n{latest['decision_url']}\n\n결정 변경 이력\n" + "\n".join(history))
+        discussion = "\n\n의견과 근거\n" + "\n".join(reader_text(note) for note in notes) if notes else ""
+        return (f"핵심 요약\n{reader_text(latest['question'])}{discussion}\n\n"
+                f"확정 결정\nv{current} · {reader_text(latest['confirmed'])}\n\n결정 변경 이력\n"
+                + "\n".join(history) + f"\n\n회의 원문\n{data['thread_url']}")
 
     def process(self, event):
         data = event["lead_record"]
@@ -249,7 +248,7 @@ class LeadRecords:
             send["attempted"] = True
             self.store.put("lead_receipt", key, send)
             try:
-                response = self.slack.post(thread, f"회의록·변경 이력 확인 · v{data['decision_version']}\n"
+                response = self.slack.post(thread, f"[기록 완료] {title} · 결정 v{data['decision_version']}\n"
                                            f"Notion : {title_link(title, notion_url)}\nSheets : {row}행", key, channel=channel,
                                            wire={"event_type": REPLY, "event_payload": payload})
             except Uncertain:

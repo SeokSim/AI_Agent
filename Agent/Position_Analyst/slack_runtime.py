@@ -8,8 +8,9 @@ import time
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
-from Agent.Common.slack_reply import slack_reply
+from Agent.Common.slack_reply import slack_reply, title_link, valid_url
 from Agent.Common.slack_settings import read_slack_settings
 
 from .codex_model import AnalysisError, CodexAnalyst, render, split_message
@@ -21,6 +22,11 @@ ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / ".runtime"
 LOG = logging.getLogger("position_analyst")
 TS = r"[0-9]{9,16}\.[0-9]{6}"
+REQUEST_LABEL = re.compile(r"(?:(?:현재|이번|원래)\s*)?(?:Slack\s*)?요청\s*(?:메시지|원문)", re.I)
+ARCHIVES = r"https?://(?:[\w-]+\.)*slack\.com/archives"
+MODEL_LINK = re.compile(r"\[(?P<markdown>[^\]\n]+)\]\(<?(?P<url>https?://[^\s<>()]+)>?\)"
+                        r"|<(?P<href>https?://[^\s<>|]+)\|(?P<slack>[^<>\n]+)>"
+                        rf"|<?(?P<empty>{ARCHIVES}/?)(?![/\w?#%-])>?", re.I)
 STATUS = {"지금어디까지됐어", "어디까지됐어", "진행상황", "진행상황알려줘",
           "이안건어디까지됐어", "현재요청진행상황", "현재요청진행상황알려줘"}
 
@@ -93,6 +99,37 @@ def incoming(payload, scope):
             "kind": kind, "text": text, "files": list(dict.fromkeys(files))}
 
 
+def request_permalink(client, request):
+    channel, ts = request["channel"], request["ts"]
+    try:
+        reply = client.chat_getPermalink(channel=channel, message_ts=ts)
+        url = reply.get("permalink")
+        if reply.get("ok") and reply.get("channel") == channel and isinstance(url, str) and valid_url(url):
+            parsed = urlsplit(url)
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if (parsed.scheme == "https" and parsed.hostname.endswith(".slack.com")
+                    and parsed.path == f"/archives/{channel}/p{ts.replace('.', '')}"
+                    and query.get("cid", [channel]) == [channel]
+                    and query.get("thread_ts", [request["thread"]]) == [request["thread"]]):
+                return url
+    except Exception as error:
+        LOG.warning("Slack 요청 링크 조회 실패 (%s)", type(error).__name__)
+    return None
+
+
+def unlink_model_request(match):
+    if match["empty"]:
+        return "Slack 메시지"
+    label = match["markdown"] or match["slack"]
+    url = match["url"] or match["href"]
+    # A generic '요청 원문' label may legitimately refer to a brief outside Slack.
+    if re.fullmatch(ARCHIVES + "/?", url, re.I):
+        return label
+    if REQUEST_LABEL.fullmatch(label) and ("slack" in label.casefold() or re.match(ARCHIVES + "/", url, re.I)):
+        return label
+    return match[0]
+
+
 class Service:
     def __init__(self, store, client, token, scope, analyst):
         self.store = store
@@ -118,7 +155,11 @@ class Service:
             self.store.materials(key, materials)
             self.store.stage(key, "Codex 포지션 분석 중")
             answer = self.analyst.analyze(request, materials, self.store.history(request), self.store.cases(request))
-            self.store.finish(key, split_message(render(answer)), answer)
+            # The model may quote an invented or older request URL. Only Slack supplies the current citation.
+            body = MODEL_LINK.sub(unlink_model_request, render(answer))
+            url = request_permalink(self.client, request)
+            citation = title_link("Slack 요청 메시지", url) if url else "Slack 요청 메시지 링크를 확인하지 못했습니다."
+            self.store.finish(key, split_message(f"{body}\n\n{citation}"), answer)
             LOG.info("분석 완료 (%s)", request["ts"])
         except Exception as error:
             LOG.warning("분석 중단 (%s, %s)", request["ts"], type(error).__name__)

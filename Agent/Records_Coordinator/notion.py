@@ -14,17 +14,33 @@ def rich_text(text):
     return [{"type": "text", "text": {"content": text[i:i + 1700]}} for i in range(0, len(text), 1700)]
 
 
+NOTION_LINK = r"https://(?:[a-zA-Z0-9-]+\.)*notion\.(?:so|com)/[^\s<>|]+"
+
+
+def stored_text(block):
+    parts = []
+    for part in block["paragraph"]["rich_text"]:
+        label = part["plain_text"]
+        url = (part.get("text", {}).get("link") or {}).get("url")
+        if url and url != label and re.fullmatch(NOTION_LINK, url):
+            parts.append(f"<{url}|{label}>")
+        else:
+            parts.append(label)
+    return "".join(parts)
+
+
 def paragraph(text):
-    pattern = re.compile(r"(?m)^(?:핵심 요약|안건|확정 결정|의견과 근거|주요 이견|미결 사항|후속 작업|"
+    pattern = re.compile(rf"<(?P<url>{NOTION_LINK})\|(?P<label>[^<>|\n]{{1,240}})>|"
+                         r"^(?:핵심 요약|안건|확정 결정|의견과 근거|주요 이견|미결 사항|후속 작업|"
                          r"회의 배경|역할별 의견|검토와 확정 기록|한 시간 적용 예시|추가로 필요한 자료|근거|"
                          r"회의 정리|역할별 검토 자료|회의 원문|결정 변경 이력|Slack 원문과 근거)$|"
-                         r"https://(?:app\.slack\.com/archives/[CG][A-Z0-9]+/p[0-9]{16}|app\.notion\.com/p/[0-9a-f]{32})")
+                         r"https://(?:app\.slack\.com/archives/[CG][A-Z0-9]+/p[0-9]{16}|app\.notion\.com/p/[0-9a-f]{32})", re.MULTILINE)
     segments, offset = [], 0
     for match in pattern.finditer(text):
         segments.extend(rich_text(text[offset:match.start()]))
-        segment = rich_text(match.group())[0]
-        if match.group().startswith("https://"):
-            segment["text"]["link"] = {"url": match.group()}
+        segment = rich_text(match.group("label") or match.group())[0]
+        if match.group("url") or match.group().startswith("https://"):
+            segment["text"]["link"] = {"url": match.group("url") or match.group()}
         else:
             segment["annotations"] = {"bold": True}
         segments.append(segment)
@@ -40,7 +56,7 @@ def paragraph(text):
 def save_managed_page(notion, key, title, content, state, checkpoint):
     from .contracts import digest
 
-    page = notion.locate(key)
+    page = notion.locate(key, title, state.get("page"))
     if page:
         page_id, _, block, current = page
         if state.get("page") and state["page"] != page_id:
@@ -60,13 +76,16 @@ def save_managed_page(notion, key, title, content, state, checkpoint):
         state.pop("absence_confirmed", None)
         checkpoint()
         try:
-            notion.create(key, title, content)
+            created = notion.create(key, title, content)
+            if created and created.get("id"):
+                state["page"] = created["id"]
+                checkpoint()
         except (Review, RuntimeError) as error:
             if not isinstance(error, Uncertain):
                 state["creating"] = False
                 checkpoint()
             raise
-    verified = notion.locate(key)
+    verified = notion.locate(key, title, state.get("page"))
     if not verified or verified[3] != content or (state.get("page") and state["page"] != verified[0]):
         raise Uncertain("Notion 저장 내용을 다시 확인해야 합니다.")
     state.update(page=verified[0], url=verified[1], written=digest(content), creating=False)
@@ -120,30 +139,37 @@ class Notion:
                 raise RuntimeError("Notion 목록의 다음 페이지를 확인할 수 없습니다.")
             cursor = current
 
-    def locate(self, key):
-        matches = [block["id"] for block in self.children(self.parent)
-                   if block["type"] == "child_page" and block["child_page"]["title"].endswith(f" [{key}]")]
+    def locate(self, key, title=None, page_id=None):
+        if page_id:
+            candidates = [(page_id, True)]
+        else:
+            candidates = [(block["id"], block["child_page"]["title"].endswith(f" [{key}]"))
+                          for block in self.children(self.parent) if block["type"] == "child_page"
+                          and (block["child_page"]["title"] == title or block["child_page"]["title"].endswith(f" [{key}]"))]
+        channel, stamp = key.removeprefix("RC-").split("-", 1)
+        footer = f"\n회의 원문\nhttps://app.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+        matches = []
+        for candidate, expected in candidates:
+            page = self.request("GET", f"pages/{candidate}")
+            if page.get("parent", {}).get("page_id") != self.parent or page.get("in_trash") or page.get("archived"):
+                raise Review("회의록 페이지가 지정된 상위 페이지 아래에 있는지 확인해 주세요.")
+            managed = []
+            for block in self.children(page["id"]):
+                if block["type"] == "paragraph":
+                    content = stored_text(block)
+                    if content.startswith(f"회의록 식별자 {key}\n") or content.endswith(footer):
+                        managed.append((page["id"], page["url"], block["id"], content))
+            if expected and not managed:
+                raise Review("회의록의 관리 문단이 이동하거나 수정되었습니다. 운영자가 확인해 주세요.")
+            matches.extend(managed)
         if len(matches) > 1:
-            raise Review("같은 Slack 안건의 Notion 페이지가 두 개 이상 있습니다. 운영자가 확인해 주세요.")
-        if not matches:
-            return None
-        page = self.request("GET", f"pages/{matches[0]}")
-        if page.get("parent", {}).get("page_id") != self.parent or page.get("in_trash") or page.get("archived"):
-            raise Review("회의록 페이지가 지정된 상위 페이지 아래에 있는지 확인해 주세요.")
-        managed = []
-        for block in self.children(page["id"]):
-            if block["type"] == "paragraph":
-                content = "".join(part["plain_text"] for part in block["paragraph"]["rich_text"])
-                if content.startswith(f"회의록 식별자 {key}\n"):
-                    managed.append((block["id"], content))
-        if len(managed) != 1:
-            raise Review("회의록의 관리 문단이 이동하거나 수정되었습니다. 운영자가 확인해 주세요.")
-        return page["id"], page["url"], *managed[0]
+            raise Review("같은 Slack 안건의 관리 본문이 여러 개입니다. 운영자가 확인해 주세요.")
+        return next(iter(matches), None)
 
     def create(self, key, title, content):
         return self.request("POST", "pages", {
             "parent": {"type": "page_id", "page_id": self.parent},
-            "properties": {"title": {"type": "title", "title": rich_text(f"{title} [{key}]")}},
+            "properties": {"title": {"type": "title", "title": rich_text(title)}},
             "children": [paragraph(content)],
         })
 
@@ -157,7 +183,7 @@ class DiscussionPage:
     def __init__(self, notion, title, source, state):
         self.notion, self.title, self.source, self.state = notion, title, source, state
 
-    def locate(self, key):
+    def locate(self, key, title=None, page_id=None):
         api = self.notion
         candidates = [self.state["page"]] if self.state.get("page") else [
             block["id"] for block in api.children(api.parent)
@@ -168,8 +194,9 @@ class DiscussionPage:
             if page.get("parent", {}).get("page_id") != api.parent or page.get("in_trash") or page.get("archived"):
                 continue
             for block in api.children(page_id):
-                rich = block.get("paragraph", {}).get("rich_text", [])
-                body = "".join(part["plain_text"] for part in rich)
+                if "paragraph" not in block:
+                    continue
+                body = stored_text(block)
                 if body.endswith("\n회의 원문\n" + self.source):
                     found.append((page_id, page["url"], block["id"], body))
         if len(found) > 1:

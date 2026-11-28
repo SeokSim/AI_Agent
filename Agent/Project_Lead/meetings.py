@@ -1,6 +1,8 @@
 """Project channel commands and meeting coordination for the Project_Lead bot."""
 
 from hashlib import sha256
+from datetime import datetime, timezone
+from pathlib import Path
 import json
 import logging
 import re
@@ -8,6 +10,7 @@ import time
 import uuid
 from html import escape
 
+from Agent.Common.display_numbers import DisplayNumbers
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Position_Analyst.codex_model import AnalysisError
 from Agent.Project_Coach.storage import encode
@@ -43,6 +46,11 @@ def bot_app(event):
 class Meetings:
     def __init__(self, base, client, scope, model, role_config, *, directory_roles=None):
         self.state = MeetingStore(base)
+        state_dir = Path(base.path).resolve().parent
+        if state_dir == Path(__file__).resolve().parent / ".runtime":
+            self.numbers = DisplayNumbers.for_workspace(Path(__file__).resolve().parents[2])
+        else:
+            self.numbers = DisplayNumbers(state_dir / "display-numbers.sqlite3")
         self.scope, self.client, self.model = scope, client, model
         self.roles = trusted_roles(role_config, scope)
         directory = {role: {k: identity[k] for k in ("app_id", "bot_id", "bot_user_id")}
@@ -385,7 +393,7 @@ class Meetings:
             channel = permalink_channel(data["existing"]) if data["existing"] else data["name"]
             roles = ", ".join(data["roles"]) or "Project_Lead"
             users = ", ".join(data["users"])
-            self.notice(db, event, f"착수 제안 {data['project']}\n목적 · {data['goal']}\n"
+            self.notice(db, event, f"[승인 대기건] 착수 제안 {data.get('title') or data['name']}\n목적 · {data['goal']}\n"
                         f"범위 · {data['bounds']}\n비공개 채널 · {channel}\n"
                         f"초대 사용자 · {users}\n참여 역할 · {roles}\n"
                         f"이 범위를 승인하려면 같은 스레드에 프로젝트 승인 {data['project']} {proposal_id} 을 보내 주세요.")
@@ -451,9 +459,10 @@ class Meetings:
                 raise MeetingInput("이미 다른 프로젝트에 연결된 채널입니다. 채널을 확인해 주세요.")
             data.update(owner=user, approval=proposal_id, hub_thread=thread, attempt=1,
                         approval_url=permalink(event["channel"], event["ts"]))
+            data["display_id"] = self.numbers.assign("PJ", project, datetime.fromtimestamp(float(event["ts"]), timezone.utc))
             db.execute("INSERT INTO lead_projects(project,team,name,phase,body) VALUES(?,?,?,'approved',?)",
                        (project, self.scope["team_id"], data["name"], encode(data)))
-            self.notice(db, event, f"{project} 착수와 초대 범위를 기록했습니다. 비공개 채널을 확인합니다.")
+            self.notice(db, event, f"{data.get('title') or data['name']} ({data['display_id']}) 착수와 초대 범위를 기록했습니다. 비공개 채널을 확인합니다.")
             return
         resume = re.fullmatch(rf"프로젝트 (재시도|채널 확인|미생성 확인)\s+({KEY})(?:\s+({CHANNEL}))?", text)
         if not resume:
@@ -499,14 +508,16 @@ class Meetings:
                 return
             spec = agenda_spec(text, project["body"]["roles"], permalink(channel, thread))
             identifier = "M-" + channel + "-" + thread.replace(".", "")
+            display_id = self.numbers.assign(spec["kind"], identifier, datetime.fromtimestamp(float(thread), timezone.utc))
             meeting = {**spec, "id": identifier, "project": project["project"], "channel": channel, "thread": thread,
+                       "display_id": display_id,
                        "stage": "agenda", "requests": {}, "results": {}, "decision_log": [], "record": None,
                        "round": 1, "followup": False, "question": None}
             self.save(db, meeting)
             roles = ", ".join(spec["tasks"]) or "Project_Lead"
             material = spec.get("pre_read")
             self.queue(db, identifier + "-agenda", channel, thread,
-                       f"회의 {spec['title']} · {identifier}\n목표 · {spec['goal']}\n"
+                       f"회의 {spec['title']} ({display_id})\n목표 · {spec['goal']}\n"
                        f"필요한 결정 · {spec['decision']}\n제약 · {spec['constraints']}\n참여 역할 · {roles}"
                        + (f"\n사전 자료 · {material['version']} · {material['url']}" if material else ""))
             return
