@@ -3,12 +3,14 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from Agent.Common.mention_meeting import MentionMeeting, mentions
+from Agent.Common.mention_meeting import MentionMeeting, mentions, opinion, structured
 from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import write_paper
+from Agent.Common.workspace_tools import meeting_writing_guide
 from Agent.Records_Coordinator.contracts import Uncertain, digest
 from Agent.Records_Coordinator.meetings import permalink
 from Agent.Records_Coordinator.notion import stored_text
@@ -22,6 +24,21 @@ HUMAN = "U99"
 ROOT = "1795839240.100000"
 SECOND = "1795839241.200000"
 THIRD = "1795839242.300000"
+
+
+class MeetingWritingPromptTest(unittest.TestCase):
+    def test_document_generation_receives_guide_but_conversation_does_not(self):
+        result = {"reply": "의견", "ask_role": "", "question": "", "mode": "chat"}
+        event = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(result)}})
+        guide = meeting_writing_guide()
+        self.assertIn("다음 행동", guide)
+        with TemporaryDirectory() as runtime, patch("Agent.Common.mention_meeting.Model") as model:
+            runner = model.return_value.run
+            runner.return_value = SimpleNamespace(returncode=0, stdout=event)
+            structured("Project_Lead", "근거 문서를 작성해 주세요.", {}, {"required": ["reply"]}, runtime=runtime)
+            self.assertIn(guide, runner.call_args.kwargs["prompt"])
+            opinion("Project_Lead", [], [], False, runtime)
+            self.assertNotIn(guide, runner.call_args.kwargs["prompt"])
 
 
 class Slack:

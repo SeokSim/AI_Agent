@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -223,6 +224,78 @@ class Notion:
 
     def locate(self, key, title=None, page_id=None):
         return find_meeting_section(self, title, record_source(key), page_id, key=key)
+
+    def sync_meeting_properties(self, page_id, source, values, state, checkpoint):
+        """Fill the verified catalogue row and update only text we previously wrote."""
+        path = f"pages/{page_id}"
+
+        def wait(reason):
+            if state.get("catalog_issue") != reason:
+                state["catalog_issue"] = reason
+                checkpoint()
+                logging.getLogger("records_coordinator").warning("%s", reason)
+            raise Uncertain(reason)
+
+        def read_properties(*, allow_legacy=False):
+            page = self.request("GET", path)
+            parent = page.get("parent", {})
+            if page.get("id") != page_id or page.get("in_trash") or page.get("archived"):
+                raise Review("홈 회의록의 페이지와 Slack 원문 연결을 확인해 주세요.")
+            if allow_legacy and parent.get("page_id") == self.parent:
+                return None
+            props = page.get("properties", {})
+            if (parent.get("data_source_id") != self.meeting_data_source_id
+                    or props.get("원본 URL", {}).get("url") != source):
+                raise Review("홈 회의록의 페이지와 Slack 원문 연결을 확인해 주세요.")
+            invalid = [name for name in values if props.get(name, {}).get("type") != "rich_text"
+                       or not isinstance(props[name].get("rich_text"), list)]
+            if invalid:
+                wait("홈 회의록에 텍스트 속성을 복구해야 합니다. " + ", ".join(invalid))
+            return props
+
+        props = read_properties(allow_legacy=True)
+        if props is None:
+            return
+        managed = state.setdefault("catalog_text", {})
+        pending = state.get("pending_catalog_text", {})
+        to_write = {}
+        for name, value in values.items():
+            spans = props[name]["rich_text"]
+            # Keep a reader's formatting, links and mentions even if the letters match.
+            if any(span.get("type") != "text" or span.get("text", {}).get("link")
+                   or any(flag for key, flag in span.get("annotations", {}).items()
+                          if key != "color" or flag != "default") for span in spans):
+                continue
+            current = "".join(span["plain_text"] for span in spans)
+            if name in pending and current == pending[name]:
+                managed[name] = current
+            if (name in managed and current != managed[name]) or (name not in managed and current):
+                continue
+            if current != value:
+                to_write[name] = value
+        if not to_write:
+            previous_pending = state.pop("pending_catalog_text", None)
+            if state.pop("catalog_issue", None) or previous_pending:
+                checkpoint()
+            return
+        # A Notion page PATCH has no revision precondition. Read the candidate fields
+        # again just before writing; other properties never enter our PATCH.
+        latest = read_properties()
+        if any(latest[name] != props[name] for name in to_write):
+            wait("홈 회의록 속성을 편집 중이어서 최신 값을 다시 대조합니다.")
+        if pending != to_write:
+            state["pending_catalog_text"] = to_write
+            checkpoint()
+        self.request("PATCH", path, {"properties": {
+            name: {"rich_text": rich_text(value)} for name, value in to_write.items()}})
+        verified = read_properties()
+        if any("".join(s["plain_text"] for s in verified[name]["rich_text"]) != value
+               for name, value in to_write.items()):
+            wait("홈 회의록의 번호와 결정 요약을 다시 확인합니다.")
+        managed.update(to_write)
+        state.pop("pending_catalog_text", None)
+        state.pop("catalog_issue", None)
+        checkpoint()
 
     def create(self, key, title, content):
         return create_meeting_page(self, title, content)

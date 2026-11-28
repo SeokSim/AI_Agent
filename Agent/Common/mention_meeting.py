@@ -17,6 +17,7 @@ from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import MissingMaterial, closing_request, source_material, write_paper
 from Agent.Common.meeting_peer_review import compare_papers
 from Agent.Common.slack_reply import slack_reply, title_link
+from Agent.Common.workspace_tools import meeting_writing_guide
 from Agent.Project_Lead.meeting_protocol import ROLE_NAMES, metadata
 from Agent.Records_Coordinator.codex_model import Model, schema
 
@@ -185,7 +186,7 @@ def chat_only(text):
                           r"(?:저장|기록|공유|게시)(?:은|는)?\s*(?:하지\s*마|하지\s*말|금지)", text, re.I))
 
 
-def structured(role, instruction, data, spec_fields, *, runtime, executable=None):
+def structured(role, instruction, data, spec_fields, *, runtime, executable=None, writing_standard=True):
     role_dir = AGENTS / role
     profile_path = AGENTS.parent / ".codex" / "agents" / (role.lower() + ".toml")
     profile = tomllib.loads(profile_path.read_text(encoding="utf-8-sig")) if profile_path.is_file() else {}
@@ -194,6 +195,10 @@ def structured(role, instruction, data, spec_fields, *, runtime, executable=None
         profile.update(model=CODEX_MODEL, model_reasoning_effort=CODEX_REASONING_EFFORT)
     guide = (role_dir / "OPERATIONS.md").read_text(encoding="utf-8-sig").split("\n## 검증 기록", 1)[0]
     common = (AGENTS / "Common" / "PROJECT_WORK.md").read_text(encoding="utf-8")
+    if writing_standard:
+        common += ("\n\nNotion 공통 작성 기준\n"
+                   "현재 회의의 본문 작성과 근거 정리에 해당하는 부분을 적용한다. 저장과 공유는 실행기가 처리한다.\n"
+                   + meeting_writing_guide())
     prompt = guide + "\n" + common + "\n" + instruction + "\n" + json.dumps(data, ensure_ascii=False)
     argv = ["-a", "never", "exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
             "--json", "-s", "read-only", "-c", "mcp_servers={}", "-c", 'web_search="disabled"']
@@ -245,7 +250,7 @@ def opinion(role, context, available, can_ask, runtime, *, executable=None):
                   "하나씩 쓴다. 검토자들이 각자 문서를 먼저 작성하고 서로의 문서를 읽을 논점이 있어야 한다. "
                   "간단한 질문에는 빈 배열을 쓴다. 이미 직접 멘션된 역할은 다시 부르지 않는다.")
     return structured(role, guide, {"conversation": context, "roles_you_can_ask": available if can_ask else []},
-                      schema(fields), runtime=runtime, executable=executable)
+                      schema(fields), runtime=runtime, executable=executable, writing_standard=False)
 
 
 def room(team, owner, channel, registry_path=REGISTRY, projects_path=PROJECTS):

@@ -1,9 +1,13 @@
 """Record a confirmed Project_Lead decision in its approved Slack project."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from html import unescape
+from pathlib import Path
 import re
+import sqlite3
 
+from Agent.Common.display_numbers import AGENDA_KINDS, DisplayNumbers
 from Agent.Common.slack_reply import title_link
 from Agent.Project_Lead.meeting_protocol import ROLE_REPLY, ROLE_REQUEST, MeetingInput, pre_read_spec, role_result
 
@@ -18,6 +22,28 @@ REQUEST = "lead_meeting_record_request_v1"
 REPLY = "lead_meeting_record_reply_v1"
 KST = timezone(timedelta(hours=9))
 OPTION_LINE = re.compile(r"(?m)^(?:([A-Z]) · |• (?:\*([A-Z]) :\*|([A-Z]) :) )([^\r\n]+)$")
+
+
+def issued_meeting_numbers(registry, project, agenda):
+    """Look up already issued numbers for a verified handoff without allocating any."""
+    if not registry.is_file():
+        return {}
+    with closing(sqlite3.connect(registry.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='display_numbers'").fetchone():
+            return {}
+        rows = db.execute("""SELECT kind, number FROM display_numbers
+            WHERE (kind='PJ' AND (source=? OR number=?)) OR (kind<>'PJ' AND source=?)""",
+                          (project, project, agenda)).fetchall()
+    values = {}
+    for kind, number in rows:
+        if (kind not in {"PJ", *AGENDA_KINDS.values()} or not isinstance(number, str)
+                or not re.fullmatch(rf"{kind}-[0-9]{{8}}-[0-9]{{2,}}", number)):
+            raise Review("프로젝트·안건 표시 번호의 발급 원장을 확인해 주세요.")
+        name = "PJ 번호" if kind == "PJ" else "안건 번호"
+        if name in values:
+            raise Review("같은 원본에 서로 다른 표시 번호가 연결되어 있습니다.")
+        values[name] = number
+    return values
 
 
 def slack_app(event):
@@ -74,6 +100,7 @@ class LeadRecords:
         self.scope, self.store, self.slack, self.notion, self.sheets = scope, store, slack, notion, sheets
         self.approvals = approvals
         self.documents = None
+        self.number_registry = DisplayNumbers.for_workspace(Path(__file__).resolve().parents[2]).path
 
     def authorization(self, project):
         if self.approvals:
@@ -304,6 +331,15 @@ class LeadRecords:
         state["content"] = self.render(key, title, data, state["versions"], state.get("notes", []))
         save_managed_page(self.notion, key, title, state["content"], state,
                           lambda: self.store.put("lead_meeting", key, state))
+        if getattr(self.notion, "meeting_data_source_id", None):
+            latest = max(state["versions"], key=int)
+            summary = " ".join(reader_text(state["versions"][latest]["confirmed"]).split())
+            if len(summary) > 160:
+                summary = summary[:159].rstrip() + "…"
+            fields = issued_meeting_numbers(self.number_registry, data["project_id"], data["agenda_id"])
+            fields["한 줄 요약"] = f"v{latest} · {summary}"
+            self.notion.sync_meeting_properties(state["page"], data["thread_url"], fields, state,
+                                                lambda: self.store.put("lead_meeting", key, state))
         stamp = datetime.fromtimestamp(float(decision["decision_ts"]), KST).strftime("%Y-%m-%d %H:%M:%S")
         identifier = data["request_id"]
         values = [stamp, "Project_Lead", f"{title} · 결정 v{version} · {decision['confirmed']}",
