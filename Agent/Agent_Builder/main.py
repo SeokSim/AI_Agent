@@ -17,7 +17,9 @@ CODEX_REASONING_EFFORT = "xhigh"
 # Resolve the shared transport by its role namespace.
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT.parents[1]))
-from Agent.Common.slack_settings import read_slack_settings
+from Agent.Common.meeting_receiver import MeetingReceiver
+from Agent.Common.meeting_review import CodexMeetingReview
+from Agent.Common.slack_settings import read_settings, read_slack_settings
 from Agent.Position_Analyst import slack_runtime as transport
 from Agent.Position_Analyst.codex_model import split_message
 from Agent.Position_Analyst.storage import Store, encode
@@ -146,10 +148,16 @@ def main():
         work.mkdir(exist_ok=True)
         store.bind(encode({k: scope[k] for k in ("team_id", "app_id", "bot_user_id", "channel_id", "user_id")}))
         service = BuilderService(store, client, None, scope, lambda text, history: codex_reply(text, history, work))
+        meeting_config = read_settings(ROOT).get("lead_meetings") if (ROOT / "settings.toml").is_file() else None
+        meeting_receiver = None
+        if meeting_config:
+            reviewer = CodexMeetingReview(ROOT, RUNTIME, model=CODEX_MODEL, effort=CODEX_REASONING_EFFORT)
+            meeting_receiver = MeetingReceiver(store, client, scope, reviewer, meeting_config,
+                                               role="Agent_Builder", logger=transport.LOG)
         pidfile = RUNTIME / "serve.pid"
         pidfile.write_text(str(os.getpid()), encoding="ascii")
         try:
-            transport.serve(RUNTIME, service, token, role="Agent_Builder")
+            transport.serve(RUNTIME, service, token, role="Agent_Builder", meeting_receiver=meeting_receiver)
         finally:
             pidfile.unlink(missing_ok=True)
 
