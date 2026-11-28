@@ -1,0 +1,579 @@
+"""Route Slack events to independent, durable change and meeting records."""
+
+from datetime import datetime, timedelta, timezone
+import logging
+import re
+import threading
+import time
+
+from Agent.Common.slack_reply import slack_reply, title_link
+from Agent.Common.workspace_tools import WorkspaceTools
+
+from .contracts import CHANGE, COMMIT_URL, QUESTION, SHA, TS, Change, Review, Uncertain, digest, fits, line
+from .git_records import safe_text
+from .lead_records import LeadRecords, REQUEST, slack_app
+from .meetings import Meetings, metadata, permalink
+
+
+LOG = logging.getLogger("records_coordinator")
+RECEIPT = "records_receipt_v1"
+KST = timezone(timedelta(hours=9))
+
+
+def git_confirmed(state):
+    return state.get("pushed") is True and fits(SHA, state.get("sha"))
+
+
+class Slack:
+    def __init__(self, scope, bot_token):
+        from slack_sdk import WebClient
+
+        self.scope = scope.slack
+        self.client = WebClient(token=bot_token, timeout=15, retry_handlers=[])
+        auth = self.client.auth_test()
+        self.channel, self.bot, self.user = self.scope["channel_id"], auth.get("bot_id"), auth.get("user_id")
+        if (auth.get("team_id") != self.scope["team_id"] or not self.bot or not self.user
+                or self.user == self.scope["user_id"] or self.user != self.scope.get("bot_user_id", self.user)):
+            raise Review("Slack 워크스페이스와 전용 봇을 확인해 주세요.")
+        bot = self.client.bots_info(bot=self.bot)["bot"]
+        if (bot.get("app_id") != self.scope["app_id"] or bot.get("user_id") != self.user
+                or bot.get("name") != "Records_Coordinator"):
+            raise Review("Slack 앱 ID, 봇 이름과 전용 토큰을 확인해 주세요.")
+        info = self.client.conversations_info(channel=self.channel)["channel"]
+        if (info.get("name") != self.scope["channel_name"] or not info.get("is_private")
+                or any(info.get(k) for k in ("is_shared", "is_ext_shared", "is_org_shared", "is_archived"))):
+            raise Review("지정된 활성 비공개 Slack 채널을 확인해 주세요.")
+        expected = {self.user, self.scope["user_id"]}
+        for bot_id, sender in scope.senders.items():
+            profile = self.client.bots_info(bot=bot_id)["bot"]
+            if profile.get("name") != sender.role or not profile.get("user_id") or bot_id == self.bot:
+                raise Review(f"발신 봇과 역할 표시명을 확인해 주세요 ({sender.role}).")
+            expected.add(profile["user_id"])
+        expected.difference_update(self.pages(self.client.conversations_members, "members"))
+        if expected:
+            raise Review("비공개 채널에 지정 사용자와 등록된 봇을 추가해 주세요.")
+        history = self.client.conversations_history(channel=self.channel, limit=1)
+        if history.get("messages"):
+            # Exercise thread-read authorization on the same restricted channel.
+            next(self.thread(history["messages"][0]["ts"]), None)
+
+    def bind_change_history(self, history):
+        expected = {self.user, self.scope["user_id"]}
+        for bot_id, sender in history.senders.items():
+            profile = self.client.bots_info(bot=bot_id)["bot"]
+            if (bot_id == self.bot or profile.get("user_id") == self.user
+                    or profile.get("id") != bot_id or profile.get("app_id") != sender.app_id
+                    or not fits(r"[UW][A-Z0-9]+", profile.get("user_id"))
+                    or sender.app_id == self.scope.get("app_id")):
+                raise Review(f"변경 전용 채널의 발신 봇과 앱을 확인해 주세요 ({sender.role}).")
+            expected.add(profile["user_id"])
+        self.change_history_members = expected
+        self.check_change_history(history)
+        latest = self.client.conversations_history(channel=history.channel, limit=1).get("messages", [])
+        if latest:
+            next(self.thread(latest[0]["ts"], channel=history.channel), None)
+
+    def check_change_history(self, history):
+        self.check_project(history.channel, self.scope["user_id"], name=history.name,
+                           allowed=self.change_history_members, exact=True)
+
+    def pages(self, method, field, *, channel=None, **kwargs):
+        cursor = None
+        while True:
+            result = method(channel=channel or self.channel, cursor=cursor, limit=100, **kwargs)
+            yield from result.get(field, [])
+            next_cursor = (result.get("response_metadata") or {}).get("next_cursor")
+            if not next_cursor:
+                if result.get("has_more"):
+                    raise RuntimeError("Slack 목록의 다음 페이지를 확인할 수 없습니다.")
+                return
+            if next_cursor == cursor:
+                raise RuntimeError("Slack 목록의 다음 페이지가 반복됐습니다.")
+            cursor = next_cursor
+
+    def check_project(self, channel, lead_user, *, name=None, allowed=None, exact=False):
+        info = self.client.conversations_info(channel=channel)["channel"]
+        if (info.get("id") != channel or not info.get("is_private")
+                or (name is not None and info.get("name") != name)
+                or any(info.get(k) for k in ("is_shared", "is_ext_shared", "is_org_shared", "is_archived", "is_im", "is_mpim"))):
+            raise Review("승인된 비공개 프로젝트 채널을 확인해 주세요.")
+        members = set(self.pages(self.client.conversations_members, "members", channel=channel))
+        unexpected = members != allowed if exact else allowed is not None and members - allowed
+        if not {self.user, self.scope["user_id"], lead_user} <= members or unexpected:
+            raise Review("프로젝트 채널의 지정 사용자와 기록·진행 봇 멤버십을 확인해 주세요.")
+
+    def thread(self, thread, *, channel=None):
+        return self.pages(self.client.conversations_replies, "messages", channel=channel, ts=thread, include_all_metadata=True)
+
+    def mark_complete(self, channel, ts):
+        from slack_sdk.errors import SlackApiError
+
+        try:
+            return self.client.reactions_add(channel=channel, timestamp=ts, name="white_check_mark").get("ok") is True
+        except SlackApiError as error:
+            if error.response.get("error") == "already_reacted":
+                return True
+            if error.response.get("error") in {"message_not_found", "not_reactable"}:
+                return None
+            raise
+
+    def post(self, thread, text, key, *, channel=None, wire=None):
+        from slack_sdk.errors import SlackApiError, SlackRequestError
+        from urllib.error import URLError
+
+        try:
+            return self.client.chat_postMessage(channel=channel or self.channel, thread_ts=thread,
+                                                unfurl_links=False, unfurl_media=False,
+                                                metadata=wire or {"event_type": RECEIPT, "event_payload": {"id": key}},
+                                                **slack_reply(text))
+        except SlackApiError as error:
+            if error.response.status_code >= 500 or error.response.get("error") in {"internal_error", "fatal_error"}:
+                raise Uncertain("Slack 답글 전송 결과를 다시 확인해야 합니다.") from None
+            raise RuntimeError("Slack 답글의 채널 또는 권한을 확인해 주세요.") from None
+        except (SlackRequestError, TimeoutError, URLError, OSError):
+            raise Uncertain("Slack 답글 전송 결과를 다시 확인해야 합니다.") from None
+
+
+class Worker:
+    def __init__(self, scope, store, slack, git, sheets, model, notion, *, approvals=None):
+        self.scope, self.store, self.slack, self.git, self.sheets, self.model = scope, store, slack, git, sheets, model
+        self.meetings = Meetings(scope, store, slack, model, notion, self.notify)
+        self.lead = LeadRecords(scope, store, slack, notion, sheets, approvals)
+
+    def history_for(self, channel):
+        history = self.scope.change_history
+        return history if history and history.channel == channel else None
+
+    def intake(self, payload):
+        cfg = self.scope.slack
+        if (payload.get("type") != "event_callback" or payload.get("team_id") != cfg["team_id"]
+                or payload.get("api_app_id") != cfg["app_id"] or not fits(r"Ev[A-Za-z0-9]+", payload.get("event_id"))):
+            return
+        event = payload.get("event") or {}
+        if not isinstance(event, dict):
+            return
+        kind, data = metadata(event)
+        if kind == REQUEST:
+            self.lead.intake(payload, event, data)
+            return
+        resolve = event.get("type") == "message_metadata_posted"
+        channel = event.get("channel_id" if resolve else "channel")
+        history = self.history_for(channel)
+        if not history and channel != cfg["channel_id"]:
+            return
+        bot_id = event.get("bot_id")
+        if bot_id:
+            if bot_id == self.slack.bot:
+                return
+            sender = (history.senders if history else self.scope.senders).get(bot_id)
+            if history:
+                app_id = slack_app(event)
+                if not sender or kind != CHANGE or app_id == cfg["app_id"] or app_id != sender.app_id:
+                    return
+            elif (not sender or kind not in {CHANGE, QUESTION}
+                  or (kind == CHANGE and self.scope.change_history)):
+                return
+        if resolve:
+            if (not bot_id or event.get("team_id") != cfg["team_id"]
+                    or not fits(TS, event.get("message_ts"))):
+                return
+            observed = {"ts": event["message_ts"], "bot_id": bot_id, "metadata": event["metadata"],
+                        "resolve": True, "sender_app": slack_app(event)}
+        elif (event.get("type") != "message" or not fits(TS, event.get("ts"))
+              or not fits(TS, event.get("thread_ts", event["ts"]))
+              or event.get("subtype") not in {None, "bot_message", "thread_broadcast"}
+              or event.get("hidden") or event.get("edited")):
+            return
+        elif not bot_id and (event.get("user") != cfg["user_id"] or slack_app(event)
+                             or event.get("subtype") == "bot_message" or not isinstance(event.get("text"), str)):
+            return
+        else:
+            observed = {key: event[key] for key in ("ts", "thread_ts", "user", "bot_id", "text", "metadata") if key in event}
+        if history:
+            observed.update(channel=channel, history_scope=history.version)
+        self.store.receive(payload["event_id"], self.scope.version, observed)
+
+    def notify(self, thread, purpose, text, *, channel=None, mark_ts=None):
+        channel = channel or self.slack.channel
+        identity = [self.scope.version, thread, purpose]
+        if channel != self.slack.channel:
+            identity.insert(1, channel)
+        key = digest(identity)[:24]
+        if not self.store.get("reply", key):
+            reply = {"scope": self.scope.version, "thread": thread, "text": text}
+            if channel != self.slack.channel:
+                reply["channel"] = channel
+            if mark_ts:
+                reply["mark_ts"] = mark_ts
+            self.store.put("reply", key, reply)
+
+    def deliver(self):
+        for key, reply in self.store.states("reply"):
+            channel = reply.get("channel", self.slack.channel)
+            history = self.history_for(channel)
+            if (reply["scope"] != self.scope.version or reply.get("next", 0) > time.time()
+                    or (channel != self.slack.channel and not history)):
+                continue
+            if reply.get("sent"):
+                if reply.get("mark_ts") and not reply.get("reaction_done"):
+                    return self.deliver_reaction(key, reply, channel)
+                continue
+            try:
+                if history:
+                    self.slack.check_change_history(history)
+                previous = [msg["ts"] for msg in self.slack.thread(reply["thread"], channel=channel)
+                            if msg.get("bot_id") == self.slack.bot and metadata(msg) == (RECEIPT, {"id": key})]
+                if previous:
+                    reply["sent"] = previous[0]
+                elif not reply.get("attempted"):
+                    reply["attempted"] = True
+                    self.store.put("reply", key, reply)
+                    try:
+                        response = self.slack.post(reply["thread"], reply["text"], key, channel=channel)
+                        if response.get("channel") != channel or not fits(TS, response.get("ts")):
+                            raise Uncertain("Slack 답글 채널과 시각을 재확인해야 합니다.")
+                        reply["sent"] = response["ts"]
+                    except Uncertain:
+                        raise
+                    except RuntimeError:
+                        reply["attempted"] = False
+                        raise
+                else:
+                    reply["next"] = time.time() + 60
+            except Exception as error:
+                reply["next"] = time.time() + 60
+                LOG.warning("Slack reply %s pending (%s)", key, type(error).__name__)
+            self.store.put("reply", key, reply)
+            return True
+        return False
+
+    def deliver_reaction(self, key, reply, channel):
+        from slack_sdk.errors import SlackApiError
+
+        try:
+            self.slack.check_change_history(self.history_for(channel))
+            marked = self.slack.mark_complete(channel, reply["mark_ts"])
+            if marked is False:
+                raise RuntimeError("Slack 반응 결과를 다시 확인해 주세요.")
+            reply.update(reaction_done=True, reaction=marked is True)
+        except Exception as error:
+            reason = error.response.get("error") if isinstance(error, SlackApiError) else None
+            reply["next"] = time.time() + (300 if reason == "missing_scope" else 60)
+            LOG.warning("Slack completion reaction %s pending (%s)", key, reason or type(error).__name__)
+        self.store.put("reply", key, reply)
+        return True
+
+    def record(self, event, received, thread, event_id, channel):
+        history = self.history_for(channel)
+        sender = (history.senders if history else self.scope.senders)[event["bot_id"]]
+        data = metadata(event)[1]
+        change = Change.parse(data, sender)
+        if data.get("thread_ts", thread) != thread:
+            raise Review("통지에 명시된 스레드와 Slack의 실제 스레드가 다릅니다.")
+        current = self.store.get("change", change.id)
+        if current:
+            if current["version"] != change.version or current["scope"] != self.scope.version:
+                raise Review(f"{change.id} · 같은 ID의 다른 변경 버전 또는 범위입니다. 담당 역할이 변경 ID를 확인해 주세요.")
+            if current["thread"] != thread or current.get("channel", self.slack.channel) != channel:
+                self.status_change(change.id, current, thread, event_id, channel)
+            elif current.get("completed") and git_confirmed(current):
+                self.complete_change(change, current)
+            elif current.get("event") == event_id:
+                self.run_change(change.id, current)
+            return
+        current = {"version": change.version, "scope": self.scope.version, "bot": event["bot_id"], "event": event_id,
+                   "thread": thread, "notice_ts": event["ts"], "notice": metadata(event)[1],
+                   "slack_url": permalink(channel, event["ts"]), "received": received}
+        if history:
+            current.update(channel=channel, history_scope=history.version)
+        self.store.put("change", change.id, current)
+        self.run_change(change.id, current)
+
+    def complete_change(self, change, state):
+        label = "[시험] " if change.test else ""
+        channel = state.get("channel", self.slack.channel)
+        self.notify(state["thread"], f"complete:{change.id}",
+                    f"✅ {label}{change.id} · 기록 완료\n{COMMIT_URL}{state['sha']}\nSheets : {state['row']}행",
+                    channel=channel, mark_ts=state["notice_ts"] if self.history_for(channel) else None)
+
+    def run_change(self, key, state, approval=None):
+        if state["scope"] != self.scope.version:
+            raise Review("변경 기록의 승인 범위가 달라졌습니다. 현재 대상을 다시 확인해 주세요.")
+        channel = state.get("channel", self.slack.channel)
+        history = self.history_for(channel)
+        if channel != self.slack.channel and (not history or history.version != state.get("history_scope")):
+            raise Review("변경 전용 채널의 승인 범위가 달라졌습니다. 현재 대상을 다시 확인해 주세요.")
+        change = Change.parse(state["notice"], (history.senders if history else self.scope.senders)[state["bot"]])
+        if state["version"] != change.version:
+            raise Review("저장된 변경 버전이 다릅니다. 담당 역할이 확인해 주세요.")
+        if state.get("completed") and git_confirmed(state):
+            self.complete_change(change, state)
+            return
+        try:
+            if history:
+                self.slack.check_change_history(history)
+            if not git_confirmed(state):
+                with self.git.prepare(change) as (work, plan, blobs):
+                    if plan.approval and (not state.get("approval") == plan.approval or approval != plan.approval):
+                        state.update(approval=plan.approval, status="승인 대기")
+                        self.store.put("change", key, state)
+                        impacts = "\n".join(f"• {path} ({change.paths[path]}) · +{added} / -{removed}"
+                                            for stat in plan.impacts for added, removed, path in [stat.split("\t", 2)])
+                        self.notify(state["thread"], f"approval:{key}:{plan.approval}",
+                                    f"{key} · 승인 대기\n{change.summary}\n원본 {COMMIT_URL}{change.source}\n"
+                                    f"검토 브랜치 {self.scope.review_branch} · 기준 {plan.head}\n{impacts}\n"
+                                    f"이 버전을 승인하려면 같은 스레드에 ‘승인 {key} {plan.approval}’을 보내 주세요.",
+                                    channel=channel)
+                        return
+                    if not state.get("summary") or not state.get("message"):
+                        draft = self.model.change(change)
+                        safe_text(draft["summary"])
+                        safe_text(draft["commit"])
+                        state.update(summary=("[시험] " if change.test else "") + draft["summary"],
+                                     message=("[시험] " if change.test else "") + draft["commit"])
+                        self.store.put("change", key, state)
+                    sha = self.git.publish(work, plan, change, blobs, state["message"])
+                    self.git.confirm(sha)
+                    state.update(sha=sha, status="시트 기록 대기", pushed=True, completed=False)
+                    self.store.put("change", key, state)
+            stamp = datetime.fromisoformat(state["received"]).astimezone(KST).strftime("%Y-%m-%d %H:%M:%S")
+            values = [stamp, change.role, state["summary"], "기록 완료", COMMIT_URL + state["sha"], key]
+            row, ready = self.sheets.locate(values, state.get("row"), self.store.minimum_sheet_row(self.scope.version))
+            state["row"] = row
+            self.store.put("change", key, state)
+            if not ready:
+                state["row"] = self.sheets.write(row, values)
+            state.update(completed=True, status="기록 완료")
+            state.pop("error", None)
+            self.store.put("change", key, state)
+            self.complete_change(change, state)
+        except Exception as error:
+            pushed = git_confirmed(state)
+            status = "시트 기록 대기" if pushed else ("확인 필요" if isinstance(error, Review) else "Git 기록 대기")
+            text = str(error) if isinstance(error, Review) else (
+                "Sheets 기록을 재확인할 수 있습니다." if pushed else "Git 또는 모델 실행을 재확인할 수 있습니다.")
+            state.update(status=status, error=type(error).__name__)
+            self.store.put("change", key, state)
+            LOG.warning("Change %s pending (%s)", key, type(error).__name__)
+            self.notify(state["thread"], f"pending:{key}:{status}:{text}",
+                        f"{key} · {status}\n{text}\n같은 스레드에서 ‘재시도 {key}’로 이어갈 수 있습니다.", channel=channel)
+
+    def status_change(self, key, state, thread, event_id, channel):
+        if thread != state["thread"] or channel != state.get("channel", self.slack.channel):
+            self.notify(thread, "origin:" + event_id, f"{key} · 원래 스레드에서 확인해 주세요.\n{state['slack_url']}", channel=channel)
+        else:
+            status = state.get("status", "접수")
+            if status == "기록 완료" and not git_confirmed(state):
+                status = "Git 기록 대기"
+            self.notify(thread, "status:" + event_id, f"{key} · {status}", channel=channel)
+
+    def user_change(self, text, thread, event_id, channel):
+        if text == "답글 미전송 확인":
+            for key, reply in self.store.states("reply"):
+                if (reply["scope"] == self.scope.version and reply["thread"] == thread
+                        and reply.get("channel", self.slack.channel) == channel
+                        and reply.get("attempted") and not reply.get("sent")):
+                    reply.update(attempted=False, next=0)
+                    self.store.put("reply", key, reply)
+            return True
+        command = re.fullmatch(r"(상태|재시도|승인)\s+([A-Za-z0-9_.-]{1,64})(?:\s+([0-9a-f]{24}))?", text)
+        if not command:
+            return False
+        action, key, approval = command.groups()
+        state = self.store.get("change", key)
+        if not state:
+            raise Review(f"{key} · 접수한 변경 ID를 확인해 주세요.")
+        history = self.history_for(channel)
+        completed_in_previous_scope = (history and history.version != state.get("history_scope")
+                                       and state.get("completed") and git_confirmed(state))
+        if (action == "상태" or completed_in_previous_scope or thread != state["thread"]
+                or channel != state.get("channel", self.slack.channel)):
+            self.status_change(key, state, thread, event_id, channel)
+        else:
+            if action == "승인" and (not approval or approval != state.get("approval")):
+                raise Review("이 스레드에 표시된 버전의 승인 코드를 확인해 주세요.")
+            self.run_change(key, state, approval if action == "승인" else None)
+        return True
+
+    def run_meeting(self, thread, state):
+        try:
+            self.meetings.run(thread, state)
+        except Exception as error:
+            state["error"] = type(error).__name__
+            self.store.put("meeting", thread, state)
+            LOG.warning("Meeting pending (%s)", type(error).__name__)
+            text = str(error) if isinstance(error, (Review, Uncertain)) else "Slack 원문, 모델 응답 또는 Notion 저장을 다시 확인해야 합니다."
+            self.notify(thread, f"meeting-pending:{thread}:{state['revision']}:{text}",
+                        f"회의록 저장 대기\n{text}\n같은 스레드에서 ‘회의록 재시도’로 이어갈 수 있습니다.")
+
+    def meeting_event(self, event, thread, event_id):
+        state = self.store.get("meeting", thread)
+        is_question = bool(event.get("bot_id"))
+        text = (event.get("text") or "").strip()
+        if is_question and (not state or not self.meetings.question(event)):
+            return
+        if state and state["scope"] != self.scope.version:
+            raise Review("회의록의 이전 연결 범위를 확인해 주세요.")
+        if state and event_id == state.get("event"):
+            if state["pending"]:
+                self.run_meeting(thread, state)
+            elif state.get("url"):
+                self.notify(thread, f"meeting:{thread}:{state['revision']}",
+                            f"회의록 : {title_link(state['title'], state['url'])}")
+            return
+        if is_question:
+            question_id, _ = self.meetings.question(event)
+            prior = state["questions"].get(question_id)
+            if prior and prior["ts"] >= event["ts"]:
+                return
+        create = re.fullmatch(r"회의록(?:\s+작성)?\s+(.+)", text)
+        if not state:
+            if not is_question and create and line(create[1], 140) and create[1] not in {"갱신", "재시도", "상태", "미생성 확인"}:
+                state = {"title": create[1], "scope": self.scope.version, "revision": 0,
+                         "decisions": {}, "questions": {}}
+            else:
+                self.notify(thread, "help:" + event_id, "같은 스레드에서 ‘회의록 <안건>’으로 시작하거나 ‘상태 <변경 ID>’로 변경 기록을 조회할 수 있습니다.")
+                return
+        elif text == "회의록 상태":
+            notice = "회의록 저장 대기" if state["pending"] else f"회의록 : {title_link(state['title'], state['url'])}"
+            self.notify(thread, "status:" + event_id, notice)
+            return
+        elif text in {"회의록 재시도", "회의록 미생성 확인"}:
+            if state["pending"]:
+                if text.endswith("미생성 확인"):
+                    state["absence_confirmed"] = True
+                self.run_meeting(thread, state)
+            return
+        else:
+            if state.get("creating"):
+                self.run_meeting(thread, state)
+                if state["pending"]:
+                    raise Uncertain("첫 페이지 저장 결과를 확인한 뒤 이 답변을 다시 처리합니다.")
+            if not is_question and text != "회의록 갱신" and not self.meetings.answer(thread, state, event):
+                return
+        state.pop("rendered", None)
+        self.meetings.sync_questions(self.slack.thread(thread), state)
+        state.update(revision=state["revision"] + 1, pending=True, event=event_id)
+        self.store.put("meeting", thread, state)
+        self.run_meeting(thread, state)
+
+    def process(self):
+        import json
+
+        job = self.store.next()
+        if not job:
+            return False
+        if job["scope"] != self.scope.version:
+            LOG.warning("Event requires previous approved scope (%s)", job["id"])
+            self.store.put("scope_review", job["id"], {"scope": job["scope"]})
+            self.store.finish(job["id"])
+            return True
+        event = json.loads(job["payload"])
+        if "lead_record" in event:
+            try:
+                self.lead.process(event)
+            except Review as error:
+                LOG.warning("Project meeting record needs review (%s / %s)", job["id"], error)
+            except Exception as error:
+                LOG.warning("Project meeting record pending (%s / %s)", job["id"], type(error).__name__)
+                self.store.delay(job["id"], time.time() + 60)
+                return True
+            self.store.finish(job["id"])
+            return True
+        channel = event.get("channel", self.slack.channel)
+        history = self.history_for(channel)
+        if channel != self.slack.channel and (not history or history.version != event.get("history_scope")):
+            LOG.warning("Event requires previous approved history scope (%s)", job["id"])
+            self.store.put("scope_review", job["id"], {"scope": job["scope"], "history_scope": event.get("history_scope")})
+            self.store.finish(job["id"])
+            return True
+        if event.get("resolve"):
+            _, declared = metadata(event)
+            root = declared.get("thread_ts") if isinstance(declared, dict) else None
+            lookup = root if fits(TS, root) else event["ts"]
+            try:
+                original = next((row for row in self.slack.thread(lookup, channel=channel) if row.get("ts") == event["ts"]
+                                 and row.get("bot_id") == event["bot_id"]
+                                 and slack_app(row) == event["sender_app"]
+                                 and metadata(row) == metadata(event)
+                                 and not (history and (row.get("hidden") or row.get("edited")))), None)
+            except Exception as error:
+                LOG.warning("Slack metadata source pending (%s)", type(error).__name__)
+                self.store.delay(job["id"], time.time() + 60)
+                return True
+            if not original:
+                LOG.warning("Slack metadata original needs review (%s)", job["id"])
+                self.store.delay(job["id"], time.time() + 60)
+                return True
+            event = original
+        thread = event.get("thread_ts", event["ts"])
+        if not fits(TS, thread):
+            self.store.finish(job["id"])
+            return True
+        change_notice = bool(event.get("bot_id")) and metadata(event)[0] == CHANGE
+        # Slack can deliver the same notice as a message and as a metadata event.
+        reply_key = f"change-notice:{event['ts']}" if history and change_notice else job["id"]
+        try:
+            if change_notice:
+                self.record(event, job["received"], thread, job["id"], channel)
+            elif event.get("bot_id"):
+                self.meeting_event(event, thread, job["id"])
+            elif not self.user_change(event["text"].strip(), thread, job["id"], channel) and not history:
+                self.meeting_event(event, thread, job["id"])
+        except Review as error:
+            self.notify(thread, "review:" + reply_key, str(error), channel=channel)
+        except Uncertain as error:
+            self.notify(thread, "deferred:" + reply_key, str(error), channel=channel)
+            self.store.delay(job["id"], time.time() + 60)
+            return True
+        except Exception as error:
+            LOG.warning("Event %s needs retry (%s)", job["id"], type(error).__name__)
+            self.notify(thread, "review:" + reply_key, "처리가 지연됐습니다. 같은 스레드에서 질문이나 요청을 다시 보내 주세요.",
+                        channel=channel)
+        self.store.finish(job["id"])
+        return True
+
+
+def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=False):
+    from slack_sdk.socket_mode import SocketModeClient
+    from slack_sdk.socket_mode.response import SocketModeResponse
+
+    socket = SocketModeClient(app_token=app_token, web_client=slack.client, auto_reconnect_enabled=True, concurrency=1)
+    hello, valid, wake = threading.Event(), threading.Event(), threading.Event()
+    serving = worker is not None or workspace_only
+    workspace = WorkspaceTools("Records_Coordinator", runtime, slack.client, slack.scope) if serving else None
+
+    def handshake(_socket, frame, _raw):
+        if frame.get("type") == "hello":
+            if (frame.get("connection_info") or {}).get("app_id") == app_id:
+                valid.set()
+            else:
+                valid.clear()
+            hello.set()
+
+    def receive(connection, frame):
+        try:
+            if frame.type == "events_api":
+                if not valid.is_set() or not serving:
+                    return
+                if not workspace.accept(frame.payload) and worker is not None:
+                    worker.intake(frame.payload)
+            connection.send_socket_mode_response(SocketModeResponse(envelope_id=frame.envelope_id))
+            wake.set()
+        except Exception as error:
+            LOG.warning("Socket Mode 수신 보류 (%s)", type(error).__name__)
+
+    socket.message_listeners.append(handshake)
+    socket.socket_mode_request_listeners.append(receive)
+    try:
+        socket.connect()
+        if not hello.wait(15) or not valid.is_set():
+            raise Review("Socket Mode의 앱 ID와 앱 수준 토큰을 확인해 주세요.")
+        LOG.info("Slack Socket Mode 확인")
+        while serving and not (runtime / "stop").exists():
+            if valid.is_set() and (workspace.process_next() or (worker and (worker.deliver() or worker.process()))):
+                continue
+            wake.wait(0.5)
+            wake.clear()
+    finally:
+        socket.close()

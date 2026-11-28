@@ -1,0 +1,222 @@
+"""Record a confirmed Project_Lead decision in its approved Slack project."""
+
+from datetime import datetime, timedelta, timezone
+from html import unescape
+import re
+
+from Agent.Common.slack_reply import title_link
+
+from .contracts import IDENTIFIER, QUESTION, TS, Review, Uncertain, digest, fits, line
+from .lead_approvals import ApprovedProject
+from .meetings import metadata, permalink
+from .notion import save_managed_page
+
+
+REQUEST = "lead_meeting_record_request_v1"
+REPLY = "lead_meeting_record_reply_v1"
+KST = timezone(timedelta(hours=9))
+
+
+def slack_app(event):
+    profile = event.get("bot_profile") or {}
+    return event.get("app_id") or (profile.get("app_id") if isinstance(profile, dict) else None)
+
+
+def url_ts(value, channel):
+    prefix = f"https://app.slack.com/archives/{channel}/p"
+    if not isinstance(value, str) or not value.startswith(prefix) or not re.fullmatch(r"[0-9]{16}", value[len(prefix):]):
+        raise Review("Slack 원문 링크가 승인된 프로젝트 채널과 일치하지 않습니다.")
+    digits = value[len(prefix):]
+    return digits[:10] + "." + digits[10:]
+
+
+class LeadRecords:
+    def __init__(self, scope, store, slack, notion, sheets, approvals=None):
+        self.scope, self.store, self.slack, self.notion, self.sheets = scope, store, slack, notion, sheets
+        self.approvals = approvals
+
+    def authorization(self, project):
+        if self.approvals:
+            return self.approvals.find(project, self.slack.bot, self.slack.user)
+        binding = self.scope.lead_projects.get(project) if isinstance(project, str) else None
+        return ApprovedProject(binding) if binding else None
+
+    def trusted(self, event, binding):
+        return (event.get("bot_id") == binding["lead_bot_id"] and slack_app(event) == binding["lead_app_id"]
+                and event.get("user") in (None, binding["lead_user_id"]) and not event.get("edited")
+                and not event.get("hidden"))
+
+    def intake(self, envelope, event, data):
+        if not isinstance(data, dict):
+            return
+        approved = self.authorization(data.get("project_id"))
+        if not approved:
+            return
+        binding = approved.binding
+        channel = binding["channel_id"]
+        if event.get("type") == "message_metadata_posted":
+            ts = event.get("message_ts")
+            if (event.get("channel_id") != channel or event.get("team_id") != self.scope.slack["team_id"]
+                    or slack_app(event) != binding["lead_app_id"] or event.get("bot_id") not in (None, binding["lead_bot_id"])
+                    or event.get("user_id") not in (None, binding["lead_user_id"])):
+                return
+        elif event.get("type") == "message" and event.get("subtype") in (None, "bot_message", "thread_broadcast"):
+            ts = event.get("ts")
+            if (event.get("channel") != channel or event.get("thread_ts") != data.get("thread_ts")
+                    or not self.trusted(event, binding)):
+                return
+        else:
+            return
+        thread = data.get("thread_ts")
+        version = data.get("decision_version")
+        if (not fits(TS, ts) or not fits(TS, thread) or thread >= ts or type(version) is not int or not 1 <= version <= 10000
+                or data.get("channel_id") != channel or data.get("role") != "Records_Coordinator"
+                or data.get("sender_role") != "Project_Lead" or data.get("recipient_app_id") != self.scope.slack["app_id"]):
+            return
+        agenda = f"M-{channel}-{thread.replace('.', '')}"
+        if (data.get("agenda_id") != agenda or data.get("request_id") != f"{agenda}-record-{version}"
+                or not fits(IDENTIFIER, data.get("question_id")) or not isinstance(data.get("decision_text"), str)
+                or not 1 <= len(data["decision_text"].strip()) <= 1200):
+            return
+        self.store.receive(envelope["event_id"], self.scope.version,
+                           {"lead_record": data, "ts": ts, "binding": digest(binding)})
+
+    def source(self, data, ts, approved):
+        binding = approved.binding
+        channel, thread = binding["channel_id"], data["thread_ts"]
+        if approved.members is None:
+            self.slack.check_project(channel, binding["lead_user_id"])
+        else:
+            self.slack.check_project(channel, binding["lead_user_id"], name=approved.name, allowed=approved.members)
+        root_ts, question_ts, decision_ts = (url_ts(data.get(key), channel)
+                                             for key in ("thread_url", "question_url", "decision_url"))
+        if root_ts != thread or not thread < question_ts < decision_ts < ts:
+            raise Review("안건, 질문, 사용자 결정과 인계의 Slack 순서를 확인해 주세요.")
+        messages = {event["ts"]: event for event in self.slack.thread(thread, channel=channel) if fits(TS, event.get("ts"))}
+        if not all(value in messages for value in (thread, question_ts, decision_ts, ts)):
+            raise Uncertain("Slack 원문이 표시된 뒤 다시 확인합니다.")
+        root, question, decision, original = (messages[value] for value in (thread, question_ts, decision_ts, ts))
+        if (not self.trusted(original, binding) or original.get("thread_ts") != thread
+                or metadata(original) != (REQUEST, data)):
+            raise Review("Project_Lead가 올린 인계 원문과 일치하지 않습니다.")
+        kind, question_data = metadata(question)
+        question_text = question.get("text")
+        if (not self.trusted(question, binding) or question.get("thread_ts") != thread or kind != QUESTION
+                or not isinstance(question_data, dict)
+                or question_data.get("schema") != "records.meeting.question/v1"
+                or any(question_data.get(key) != expected for key, expected in {
+                    "id": data["question_id"], "project_id": data["project_id"],
+                    "agenda_id": data["agenda_id"], "thread_ts": thread}.items())
+                or not line(question_data.get("question"), 1200)
+                or not isinstance(question_text, str) or question_data["question"] not in question_text):
+            raise Review("Project_Lead가 발행한 결정 질문의 원문을 확인해 주세요.")
+        user = self.scope.slack["user_id"]
+        if any(item.get("user") != user or item.get("bot_id") or slack_app(item) or item.get("edited")
+               or item.get("hidden") or item.get("subtype") in {"bot_message", "message_changed"} for item in (root, decision)):
+            raise Review("지정 사용자의 안건과 결정 원문을 확인해 주세요.")
+        if decision.get("thread_ts") != thread or not isinstance(decision.get("text"), str):
+            raise Review("결정 메시지가 안건과 같은 스레드에 있어야 합니다.")
+        pattern = rf"결정\s+{re.escape(data['question_id'])}\s+(.+)"
+        answer = re.fullmatch(pattern, unescape(decision["text"]).strip(), re.DOTALL)
+        if not answer:
+            raise Review("지정 사용자가 직접 확정한 Slack 답변을 확인해 주세요.")
+        choice = answer.group(1)
+        if choice.startswith("직접 "):
+            confirmed = choice[3:].strip()
+        else:
+            options = dict(re.findall(r"(?m)^([A-Z]) · ([^\r\n]+)$", unescape(question_text)))
+            confirmed = options.get(choice)
+        if not confirmed or confirmed != unescape(data["decision_text"]).strip():
+            raise Review("인계의 확정 내용과 Slack 사용자 답변이 다릅니다.")
+        root_text = root.get("text")
+        if not isinstance(root_text, str) or not root_text.startswith("회의 "):
+            raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
+        title = unescape(root_text.split("\n", 1)[0]).removeprefix("회의 ").strip()
+        if not line(title, 140):
+            raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
+        return title, {"confirmed": confirmed, "question": question_data["question"],
+                       "decision_ts": decision_ts, "decision_url": data["decision_url"],
+                       "question_url": data["question_url"]}
+
+    def render(self, key, title, data, versions):
+        current = max(map(int, versions))
+        latest = versions[str(current)]
+        history = [f"• v{n} · {entry['confirmed']}\n  결정 {entry['decision_url']}\n  질문 {entry['question_url']}"
+                   for n, entry in sorted(versions.items(), key=lambda pair: int(pair[0]))]
+        return (f"회의록 식별자 {key}\n\n안건\n{title}\n{data['thread_url']}\n\n확정 결정\nv{current} · "
+                f"{latest['confirmed']}\n{latest['decision_url']}\n\n결정 변경 이력\n" + "\n".join(history))
+
+    def process(self, event):
+        data = event["lead_record"]
+        approved = self.authorization(data["project_id"])
+        if not approved or digest(approved.binding) != event["binding"]:
+            raise Review("회의 인계 승인 범위가 변경됐습니다.")
+        binding = approved.binding
+        key = f"RC-{binding['channel_id']}-{data['thread_ts']}"
+        state = self.store.get("lead_meeting", key) or {"scope": digest([self.scope.version, binding]), "versions": {}}
+        if state["scope"] != digest([self.scope.version, binding]):
+            raise Review("기존 공식 회의록의 승인 범위를 확인해 주세요.")
+        title, decision = self.source(data, event["ts"], approved)
+        version = str(data["decision_version"])
+        prior = state["versions"].get(version)
+        if prior and prior != decision:
+            raise Review("같은 결정 버전에 다른 Slack 원문이 있습니다.")
+        if any(other != version and entry["decision_ts"] == decision["decision_ts"]
+               for other, entry in state["versions"].items()):
+            raise Review("사용자 결정 원문이 이미 다른 버전에 기록됐습니다.")
+        if state.get("attempted_update") or state.get("creating"):
+            # Finish the last attempted content before mixing a newly received version into it.
+            save_managed_page(self.notion, key, state["title"], state["content"], state,
+                              lambda: self.store.put("lead_meeting", key, state))
+        state["versions"][version] = decision
+        state["title"] = title
+        state["content"] = self.render(key, title, data, state["versions"])
+        save_managed_page(self.notion, key, title, state["content"], state,
+                          lambda: self.store.put("lead_meeting", key, state))
+        stamp = datetime.fromtimestamp(float(decision["decision_ts"]), KST).strftime("%Y-%m-%d %H:%M:%S")
+        identifier = data["request_id"]
+        values = [stamp, "Project_Lead", f"{title} · 결정 v{version} · {decision['confirmed']}",
+                  "기록 완료", decision["decision_url"], identifier]
+        row = self.store.get("decision_row", identifier) or {"scope": self.scope.version}
+        if row["scope"] != self.scope.version:
+            raise Review("변경 이력의 기존 Sheets 연결 범위를 확인해 주세요.")
+        number, reconciled = self.sheets.locate(values, row.get("row"), self.store.minimum_sheet_row(self.scope.version))
+        row["row"] = number
+        self.store.put("decision_row", identifier, row)
+        if not reconciled:
+            number = self.sheets.write(number, values)
+        row.update(row=number, completed=True)
+        self.store.put("decision_row", identifier, row)
+        self.receipt(data, state["title"], state["url"], number)
+
+    def receipt(self, data, title, notion_url, row):
+        channel, thread = data["channel_id"], data["thread_ts"]
+        payload = {key: data[key] for key in ("project_id", "agenda_id", "request_id", "thread_ts", "question_id", "decision_version")}
+        payload.update(role="Records_Coordinator", status="saved", notion_url=notion_url, sheet_row=row)
+        key = data["request_id"]
+        send = self.store.get("lead_receipt", key) or {}
+        if send.get("sent"):
+            return
+        previous = next((message for message in self.slack.thread(thread, channel=channel)
+                         if message.get("bot_id") == self.slack.bot and metadata(message) == (REPLY, payload)), None)
+        if previous:
+            send["sent"] = previous["ts"]
+        elif send.get("attempted"):
+            raise Uncertain("기록 확인 회신의 Slack 전송 결과를 다시 확인합니다.")
+        else:
+            send["attempted"] = True
+            self.store.put("lead_receipt", key, send)
+            try:
+                response = self.slack.post(thread, f"회의록·변경 이력 확인 · v{data['decision_version']}\n"
+                                           f"Notion : {title_link(title, notion_url)}\nSheets : {row}행", key, channel=channel,
+                                           wire={"event_type": REPLY, "event_payload": payload})
+            except Uncertain:
+                raise
+            except RuntimeError:
+                send["attempted"] = False
+                self.store.put("lead_receipt", key, send)
+                raise
+            if response.get("channel") != channel or not fits(TS, response.get("ts")):
+                raise Uncertain("기록 확인 회신의 채널과 시각을 다시 확인합니다.")
+            send["sent"] = response["ts"]
+        self.store.put("lead_receipt", key, send)

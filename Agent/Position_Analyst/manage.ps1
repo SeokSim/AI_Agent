@@ -12,8 +12,13 @@ if ($Action -eq 'Check') { $Action = 'doctor' }
 $Runtime = Join-Path $PSScriptRoot '.runtime'
 $Venv = Join-Path $PSScriptRoot '.venv'
 $Python = Join-Path $Venv 'Scripts/python.exe'
-$Main = Join-Path $PSScriptRoot 'slack_bot.py'
+$Main = Join-Path $PSScriptRoot 'main.py'
+$LegacyMain = Join-Path $PSScriptRoot 'slack_bot.py'
+$workerPaths = @([regex]::Escape($Main), [regex]::Escape($LegacyMain)) -join '|'
+$WorkerPattern = '(?:^|\s)"?(?:' + $workerPaths + ')"?\s+serve(?:\s|$)'
 $Settings = Join-Path $Runtime 'settings.json'
+$CanonicalSettings = Join-Path $PSScriptRoot 'settings.toml'
+$SettingsTool = Join-Path $PSScriptRoot '../Common/slack_settings.py'
 $Secrets = Join-Path $Runtime 'tokens.dpapi.json'
 $PidFile = Join-Path $Runtime 'serve.pid'
 $StopFile = Join-Path $Runtime 'stop'
@@ -35,7 +40,7 @@ function Get-Worker {
     [int]$workerId = 0
     if (-not [int]::TryParse((Get-Content -Raw -LiteralPath $PidFile), [ref]$workerId)) { return }
     $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $workerId"
-    if ($process -and $process.CommandLine -match [regex]::Escape($Main) -and $process.CommandLine -match '\bserve\b') {
+    if ($process -and $process.CommandLine -match $WorkerPattern) {
         return $process
     }
 }
@@ -70,7 +75,13 @@ function With-Tokens([scriptblock]$Body) {
         }
         & $Body
     } finally {
-        foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
     }
 }
 
@@ -113,14 +124,28 @@ if ($Action -in @('Secrets', 'configure')) {
     if (Get-Worker) { throw 'Stop the worker before changing Slack configuration.' }
     $old = Read-Json $Settings
     $oldTokens = Read-Json $Secrets
-    $values = [ordered]@{channel_name='position-analyst'}
+    $values = [ordered]@{}
     $fields = [ordered]@{app_id='Slack App ID from Basic Information (A...)'; channel_id='Private channel ID (C... or G...)'; user_id='Allowed member ID (U... or W...)'}
     $patterns = @{app_id='^A[A-Z0-9]+$'; channel_id='^[CG][A-Z0-9]+$'; user_id='^[UW][A-Z0-9]+$'}
-    foreach ($key in $fields.Keys) {
-        $value = (Read-Host "$($fields[$key]) (Enter to keep saved value)").Trim()
-        if (-not $value -and $old) { $value = $old.$key }
-        if ($value -notmatch $patterns[$key]) { throw "Invalid ID: $key" }
-        $values[$key] = $value
+    $hasCanonicalSettings = Test-Path -LiteralPath $CanonicalSettings -PathType Leaf
+    if ($Action -eq 'configure' -or -not $hasCanonicalSettings) {
+        if ($hasCanonicalSettings) {
+            $old = & $Python -X utf8 $SettingsTool read $PSScriptRoot
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read settings.toml.' }
+            $old = $old | ConvertFrom-Json
+        }
+        $values['channel_name'] = if ($old -and $old.channel_name) { $old.channel_name } else { 'position-analyst' }
+        if (-not $hasCanonicalSettings -and $old) {
+            foreach ($key in @('team_id', 'bot_user_id')) {
+                if ($old.$key) { $values[$key] = $old.$key }
+            }
+        }
+        foreach ($key in $fields.Keys) {
+            $value = (Read-Host "$($fields[$key]) (Enter to keep saved value)").Trim()
+            if (-not $value -and $old) { $value = $old.$key }
+            if ($value -notmatch $patterns[$key]) { throw "Invalid ID: $key" }
+            $values[$key] = $value
+        }
     }
     $encrypted = [ordered]@{}
     $labels = @('Bot User OAuth Token (xoxb-)', 'App-Level Token with connections:write (xapp-)')
@@ -138,7 +163,12 @@ if ($Action -in @('Secrets', 'configure')) {
         $encrypted[$key] = ConvertFrom-SecureString -SecureString $secure
     }
     Save-Json $encrypted $Secrets
-    Save-Json $values $Settings
+    if (-not $hasCanonicalSettings) {
+        Save-Json $values $Settings
+    } elseif ($Action -eq 'configure') {
+        ($values | ConvertTo-Json -Compress) | & $Python -X utf8 $SettingsTool write $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot update settings.toml.' }
+    }
     Write-Output 'Slack settings and Windows DPAPI encrypted tokens saved. Run -Action Check next.'
     return
 }

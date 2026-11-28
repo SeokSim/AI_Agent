@@ -1,0 +1,25 @@
+{
+  "display_information": {
+    "name": "Records_Coordinator",
+    "description": "에이전트 변경 이력과 회의록을 Slack 스레드에서 기록합니다."
+  },
+  "features": {
+    "bot_user": { "display_name": "Records_Coordinator", "always_online": false }
+  },
+  "oauth_config": {
+    "scopes": { "bot": ["chat:write", "groups:history", "groups:read", "users:read", "metadata.message:read", "files:read", "reactions:read", "reactions:write", "app_mentions:read", "files:write"] }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "bot_events": ["message.groups", "message_metadata_posted", "reaction_added", "app_mention"],
+      "metadata_subscriptions": [
+        { "app_id": "*", "event_type": "records_change_v1" },
+        { "app_id": "*", "event_type": "records_meeting_question_v1" },
+        { "app_id": "A0000000006", "event_type": "lead_meeting_record_request_v1" }
+      ]
+    },
+    "socket_mode_enabled": true,
+    "org_deploy_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

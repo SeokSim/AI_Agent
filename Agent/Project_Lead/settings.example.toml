@@ -1,0 +1,14 @@
+[slack]
+team_id = "T_EXAMPLE"
+app_id = "A_EXAMPLE"
+channel_name = "project-lead"
+channel_id = "C_EXAMPLE"
+user_id = "U_EXAMPLE"
+
+# Use verified IDs of an existing installed app. Enable for an approved test after its receiver is ready.
+# [meeting_roles.Project_Coach]
+# app_id = "A_EXAMPLE"
+# bot_id = "B_EXAMPLE"
+# bot_user_id = "U_EXAMPLE"
+# enabled = false
+# projects = ["PRJ-EXAMPLE"]

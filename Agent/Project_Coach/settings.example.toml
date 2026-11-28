@@ -1,0 +1,15 @@
+[slack]
+team_id = "T_EXAMPLE"
+app_id = "A_EXAMPLE"
+channel_name = "project-coach"
+channel_id = "C_EXAMPLE"
+user_id = "U_EXAMPLE"
+# bot_user_id = "U_BOT_EXAMPLE"
+
+# Enable only for explicitly approved private project channels.
+# [lead_meetings]
+# app_id = "ALEAD"
+# bot_id = "BLEAD"
+# bot_user_id = "ULEAD"
+# [lead_meetings.projects]
+# PRJ-EXAMPLE = "CPROJECT"

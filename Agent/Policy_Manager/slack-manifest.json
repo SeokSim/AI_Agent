@@ -1,0 +1,24 @@
+{
+  "display_information": {
+    "name": "Policy_Manager",
+    "description": "AI_Agent의 공통 파일·자료·코드·문서 기준과 예외를 검토합니다."
+  },
+  "features": {
+    "bot_user": { "display_name": "Policy_Manager", "always_online": false }
+  },
+  "oauth_config": {
+    "scopes": { "bot": ["chat:write", "groups:history", "groups:read", "users:read", "files:read", "metadata.message:read", "reactions:read", "reactions:write", "app_mentions:read", "files:write"] }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "bot_events": ["message.groups", "message_metadata_posted", "reaction_added", "app_mention"],
+      "metadata_subscriptions": [
+        { "app_id": "A0000000006", "event_type": "lead_meeting_role_request_v1" },
+        { "app_id": "A0000000008", "event_type": "records_receipt_v1" }
+      ]
+    },
+    "socket_mode_enabled": true,
+    "org_deploy_enabled": false,
+    "token_rotation_enabled": false
+  }
+}
