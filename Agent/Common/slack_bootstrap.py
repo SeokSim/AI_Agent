@@ -23,6 +23,13 @@ else:
 SCRIPT = Path(__file__).resolve()
 POWERSHELL = SCRIPT.with_name("SlackCredentials.ps1")
 SLACK_TOKENS = ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")
+# Public sender IDs in the role manifests, documented in the workspace README.
+MANIFEST_SENDERS = {
+    "A0000000001": "Agent_Builder", "A0000000002": "Application_Writer",
+    "A0000000003": "Policy_Manager", "A0000000004": "Position_Analyst",
+    "A0000000005": "Project_Coach", "A0000000006": "Project_Lead",
+    "A0000000007": "Project_Manager", "A0000000008": "Records_Coordinator",
+}
 
 
 class BootstrapError(Exception):
@@ -98,6 +105,36 @@ def registered_app(stage, team_id):
     if not re.fullmatch(SLACK_IDS["app_id"], app_id):
         raise BootstrapError("cli_registration_mismatch")
     return app_id
+
+
+def installation_manifest(role, team_id):
+    manifest = read_json(role / "slack-manifest.json")
+    events = manifest.get("settings", {}).get("event_subscriptions", {})
+    if "metadata_subscriptions" not in events:
+        return manifest
+    subscriptions = []
+    for entry in events["metadata_subscriptions"]:
+        sender = MANIFEST_SENDERS.get(entry["app_id"])
+        if sender:
+            path = role.parent / sender / "settings.toml"
+            if not path.is_file():
+                continue
+            scope = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("slack", {})
+            app_id = scope.get("app_id", "")
+            if scope.get("team_id") != team_id or not app_id:
+                continue
+            if (not isinstance(app_id, str) or not re.fullmatch(SLACK_IDS["app_id"], app_id)
+                    or app_id in MANIFEST_SENDERS or app_id == "AEXAMPLE"):
+                raise BootstrapError("manifest_needs_review")
+            entry = {**entry, "app_id": app_id}
+        if entry in subscriptions:
+            raise BootstrapError("manifest_needs_review")
+        subscriptions.append(entry)
+    if subscriptions:
+        events["metadata_subscriptions"] = subscriptions
+    else:
+        del events["metadata_subscriptions"]
+    return manifest
 
 
 def prepare(stage, manifest, binding):
@@ -304,7 +341,7 @@ def install(role, target, binding, *, new_app=False, explicit_cli=None):
     if not program:
         return result("cli_unavailable", app)
     manifest_path = role / "slack-manifest.json"
-    manifest = read_json(manifest_path)
+    manifest = installation_manifest(role, binding["team_id"])
     setup = manifest.get("settings", {})
     if (manifest.get("display_information", {}).get("name") != role.name
             or manifest.get("features", {}).get("bot_user", {}).get("display_name") != role.name

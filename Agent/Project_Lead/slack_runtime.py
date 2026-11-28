@@ -165,14 +165,19 @@ def main(argv=None):
                 model.login()
                 meetings = None
                 if args.command == "serve":
+                    from Agent.Common.mention_meeting import registered_roles
+
                     store.bind(scope)
                     store.recover()
                     config = ROOT / "settings.toml"
                     settings = tomllib.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
-                    meetings = Meetings(store, client, scope, model, settings.get("meeting_roles", {}))
+                    directory = registered_roles(scope["team_id"], scope["user_id"])
+                    meetings = Meetings(store, client, scope, model, settings.get("meeting_roles", {}),
+                                        directory_roles=directory)
                     meetings.recover()
                 service = Service(store, client, scope, model, meetings)
-                connect(service, token, RUNTIME, listening=args.command == "serve", role="Project_Lead")
+                connect(service, token, RUNTIME, listening=args.command == "serve", role="Project_Lead",
+                        executable=model.binary)
                 if args.command == "check":
                     print(encode({**scope, "socket_mode": True, "codex_login": True}))
             finally:

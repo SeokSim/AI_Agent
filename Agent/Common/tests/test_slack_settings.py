@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from Agent.Common.slack_settings import read_settings, read_slack_settings, write_slack_settings
+from Agent.Common.slack_bootstrap import BootstrapError, installation_manifest
 
 
 class SlackSettingsTest(unittest.TestCase):
@@ -34,6 +35,42 @@ class SlackSettingsTest(unittest.TestCase):
                 if path.parent.name == "Records_Coordinator":
                     self.assertIn(("*", "records_change_v1"), pairs)
                     self.assertIn(("*", "records_meeting_question_v1"), pairs)
+
+    def test_manifest_uses_only_senders_in_target_workspace(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            role = root / "Records_Coordinator"
+            role.mkdir()
+            path = role / "slack-manifest.json"
+            fixed = {"app_id": "*", "event_type": "records_change_v1"}
+            template = {"settings": {"event_subscriptions": {"metadata_subscriptions": [
+                fixed, {"app_id": "A0000000006", "event_type": "lead_meeting_record_request_v1"}]}}}
+            path.write_text(json.dumps(template), encoding="utf-8")
+
+            def entries(team):
+                return installation_manifest(role, team)["settings"]["event_subscriptions"]["metadata_subscriptions"]
+
+            self.assertEqual(entries("T123"), [fixed])
+            peer = root / "Project_Lead"
+            peer.mkdir()
+            (peer / "settings.toml").write_text('[slack]\nteam_id="T123"\napp_id="A123"\n', encoding="utf-8")
+            self.assertEqual(entries("T123"), [fixed, {"app_id": "A123", "event_type": "lead_meeting_record_request_v1"}])
+            self.assertEqual(entries("T456"), [fixed])
+            (peer / "settings.toml").write_text('[slack]\nteam_id="T123"\napp_id="*"\n', encoding="utf-8")
+            with self.assertRaisesRegex(BootstrapError, "manifest_needs_review"):
+                entries("T123")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), template)
+
+    def test_manifest_without_registered_senders_omits_only_the_metadata_filters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            role = Path(folder) / "Project_Coach"
+            role.mkdir()
+            events = {"bot_events": ["message.groups", "message_metadata_posted"], "metadata_subscriptions": [
+                {"app_id": "A0000000006", "event_type": "lead_meeting_role_request_v1"}]}
+            (role / "slack-manifest.json").write_text(json.dumps({"settings": {"event_subscriptions": events}}),
+                                                     encoding="utf-8")
+            resolved = installation_manifest(role, "T123")
+            self.assertEqual(resolved["settings"]["event_subscriptions"], {"bot_events": events["bot_events"]})
 
     def test_prefers_toml_and_keeps_legacy_json_as_fallback(self):
         with tempfile.TemporaryDirectory() as folder:

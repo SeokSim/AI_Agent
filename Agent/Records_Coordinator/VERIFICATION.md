@@ -3,7 +3,7 @@
 ## 2026-11-28 · 봇 토큰 교체 후 다른 역할의 변경 기록
 
 - Slack `auth.revoke`로 기존 봇 토큰을 폐기하고 해당 토큰의 `auth.test`가 `account_inactive`를 반환하는지 확인했다. 같은 앱과 봇의 새 토큰을 확인한 뒤 PowerShell에서 Windows DPAPI로 저장했다. Project_Lead의 봇으로 기록 담당을 `#agent-records`와 `#code-history`에 다시 초대하고 실제 멤버십을 확인했다. 정식 모드의 Slack·Git·Sheets·Notion·Codex 점검과 기존 앱 수준 자격 증명을 사용한 Socket Mode 연결을 확인했다.
-- `#code-history` 변경 통지는 등록된 다른 봇 7개가 발신한다. Agent_Builder가 기록 담당 변경의 인계 안내를 자기 봇으로 발신했다. 11:22 KST에 발신한 통지는 검토 브랜치와 Sheets 변경 이력 5행에 기록됐다. 원문에 Records_Coordinator가 남긴 ✅ 반응 1개와 같은 스레드의 완료 답글 1개를 각각 확인했다. [Git 검토 커밋](https://github.com/SeokSim/AI_Agent/commit/9390a0c8119581ff1afc030b9a24aa5e5414125c)
+- `#code-history` 변경 통지는 등록된 다른 봇 7개가 발신한다. Agent_Builder가 기록 담당 변경의 인계 안내를 자기 봇으로 발신했다. 11:22 KST에 발신한 통지는 검토 브랜치와 Sheets 변경 이력 5행에 기록됐다. 원문에 Records_Coordinator가 남긴 ✅ 반응 1개와 같은 스레드의 완료 답글 1개를 각각 확인했다.
 
 ## 2026-11-28 · 원문 ✅ 반응 재개
 
@@ -20,7 +20,7 @@
 
 - 변경 전용 채널의 발신 앱·봇 ID와 채널 구성원을 대조하는 경로를 추가했다. 로컬 설정을 읽어 여덟 발신 역할이 등록됐고 기존 기록·회의록 설정 식별자가 동일함을 확인했다.
 - 모의 Slack·Sheets와 임시 로컬 Git에서 자기 앱 발신 확인, 다른 채널의 재시도 차단, 원격 Git과 시트 재조회 후 원문 반응, 권한 부족 시 완료 답글 보존, 재시작 뒤 반응 재시도를 확인했다. 기존 회의록 검증을 포함한 기록 담당 Python 테스트 30개가 통과했다. 실제 Slack 반응에는 기록 앱의 `reactions:write` 승인이 필요하다.
-- 10:29 KST 실제 비공개 `#code-history`에서 Records_Coordinator 자기 앱의 운영 안내 추가 통지를 접수했다. [검토 브랜치 커밋](https://github.com/SeokSim/AI_Agent/commit/b84a707b3cd5269a7d12a3331b7b9242ec3ee41e)과 Sheets 변경 이력 4행을 대조하고 같은 스레드의 ✅ 기록 완료 답글을 확인했다. 원문 반응은 `missing_scope`로 재시도 대기 상태다.
+- 10:29 KST 실제 비공개 `#code-history`에서 Records_Coordinator 자기 앱의 운영 안내 추가 통지를 접수했다. 검토 브랜치 커밋과 Sheets 변경 이력 4행을 대조하고 같은 스레드의 ✅ 기록 완료 답글을 확인했다. 원문 반응은 `missing_scope`로 재시도 대기 상태다.
 
 ## 2026-11-28 · 착수 승인에서 실제 프로젝트 자동 연결
 

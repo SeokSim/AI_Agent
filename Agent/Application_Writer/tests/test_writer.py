@@ -108,6 +108,18 @@ class WriterTest(unittest.TestCase):
         self.assertEqual(len(restored["revision_ids_latest_first"]), 3)
         self.assertEqual(self.store.context(other)["documents"][0]["body"], "다른 스레드의 독립 본문입니다.")
 
+    def test_public_notice_keeps_its_title_across_a_change_of_hours(self):
+        case = {"company": "", "role": "", "posting": "", "question": "공구 대여소 이용 안내"}
+        request = self.accept(1, "공구 대여소가 오후 6시에 닫는다고 안내문을 써 줘.")
+        self.run_request(request, output(change(case=case, body="오후 6시에 닫습니다.")))
+        follow = self.accept(2, "오후 5시로 바뀌었어.", request["thread"])
+        previous = self.store.context(follow)["documents"][0]
+        self.run_request(follow, output(change(case=case, mode="replace", document_id=previous["id"],
+                                              target="6시", replacement="5시")))
+        current, = self.store.context(follow)["documents"]
+        self.assertEqual((current["id"], current["case"], current["body"]),
+                         (previous["id"], case, "오후 5시에 닫습니다."))
+
     def test_explicit_case_cannot_overwrite_other_role(self):
         request = self.accept(1, "기획 문항을 써 줘.")
         self.run_request(request, output(change(body="기획 경험")))

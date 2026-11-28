@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import sys
 
+from Agent.Common.meeting_receiver import MeetingReceiver
+from Agent.Common.meeting_review import CodexMeetingReview
 from Agent.Common.slack_settings import read_settings
 from Agent.Position_Analyst.codex_model import AnalysisError
 from Agent.Position_Analyst.slack_runtime import TS, incoming, single_instance
@@ -117,7 +119,8 @@ def run(args):
             try:
                 if serving:
                     pid.write_text(str(os.getpid()), encoding="ascii")
-                client, token, scope = identify(read_settings(ROLE, require_slack=True)["slack"])
+                settings = read_settings(ROLE, require_slack=True)
+                client, token, scope = identify(settings["slack"])
                 model = CodexPolicy(executable=args.codex)
                 model.login()
                 if serving:
@@ -126,7 +129,15 @@ def run(args):
                     store.bind(scope)
                     store.recover()
                 service = Service(store, client, scope, model)
-                connect(service, token, RUNTIME, listening=serving, role="Policy_Manager")
+                meeting_receiver = None
+                if serving and (meeting_config := settings.get("lead_meetings")):
+                    reviewer = CodexMeetingReview(ROLE, RUNTIME, model=model.profile["model"],
+                                                  effort=model.profile["model_reasoning_effort"],
+                                                  executable=model.binary)
+                    meeting_receiver = MeetingReceiver(store, client, scope, reviewer, meeting_config,
+                                                       role="Policy_Manager", logger=LOG)
+                connect(service, token, RUNTIME, listening=serving, role="Policy_Manager",
+                        meeting_receiver=meeting_receiver, executable=model.binary)
                 if not serving:
                     print(encode({**scope, "socket_mode": True, "codex_login": True}))
             finally:

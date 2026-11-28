@@ -14,7 +14,7 @@ THREAD = "1900000000.000001"
 TS = "1900000000.000002"
 VERSION = "AA-v1"
 QUOTE = "가용 시간 안에 실행과 검토를 끝냅니다."
-SOURCE = pre_read_spec("https://app.notion.com/p/00112233445566778899aabbccddeeff | " + VERSION)
+SOURCE = pre_read_spec("https://app.notion.com/p/00000000000040008000000000000abc | " + VERSION)
 SCOPE = dict(team_id="TTEAM", app_id="ACOACH", bot_user_id="UCOACH", user_id="UOWNER", channel_id="CCOACH")
 CONFIG = dict(app_id="ALEAD", bot_id="BLEAD", bot_user_id="ULEAD", projects={"AA": CHANNEL})
 
@@ -96,6 +96,26 @@ class MeetingReceiverTests(unittest.TestCase):
         self.original["metadata"]["event_payload"]["question"] = "수정한 질문"
         self.drain()
         self.assertEqual(self.posts + self.reads, [])
+
+    def test_registered_review_roles_check_the_target_role_and_reply_with_own_identity(self):
+        for role, app in (("Agent_Builder", "ABUILDER"), ("Policy_Manager", "APOLICY")):
+            with self.subTest(role=role):
+                self.receiver = MeetingReceiver(self.store, self.client, {**SCOPE, "app_id": app},
+                                                self.coach, CONFIG, role=role)
+                self.request.update(role=role, recipient_app_id=app, request_id=f"R-{role}")
+                self.original["metadata"] = meta(ROLE_REQUEST, **self.request)
+                event = {**self.event(self.original), "api_app_id": app}
+                wrong_role = {**self.request, "role": "Project_Coach"}
+                wrong = {**event, "event": {**event["event"], "metadata": meta(ROLE_REQUEST, **wrong_role)}}
+                self.assertFalse(self.receiver.receive(wrong))
+                self.assertTrue(self.receiver.receive(event))
+                self.assertTrue(self.receiver.receive(event))
+                self.drain()
+                message = self.posts[-1]
+                self.assertEqual(message["thread_ts"], THREAD)
+                self.assertEqual(message["metadata"]["event_payload"]["role"], role)
+                self.assertEqual(message["metadata"]["event_payload"]["pre_read_quote"], QUOTE)
+        self.assertEqual(len(self.posts), 2)
 
     def test_mismatched_notion_version_is_not_a_role_reply(self):
         self.body = self.body.replace(VERSION, "AA-v2")
