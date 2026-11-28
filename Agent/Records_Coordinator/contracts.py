@@ -172,6 +172,7 @@ class Scope:
     lead_approval: dict | None = None
     change_history: ChangeHistory | None = None
     meeting_data_source_id: str | None = None
+    legacy_channel_retired: bool = False
 
     @property
     def version(self):
@@ -228,8 +229,12 @@ class Scope:
         if catalog and (catalog == str(UUID(parent)) or
                         history and catalog in {history.notion_data_source_id, history.handbook_data_source_id}):
             raise ValueError("회의록에는 자료 목록 전용 데이터 원본을 사용하세요.")
+        retired = records.get("legacy_channel_retired", False)
+        if type(retired) is not bool or (retired and (records.get("approved") is not True
+                or not history or history.name != "code-history")):
+            raise ValueError("기존 기록 채널을 종료하려면 승인된 정식 모드와 별도 #code-history가 필요합니다.")
         return cls(slack, senders, branch, sheet, tab, parent, records.get("approved") is True,
-                   projects, approval, history, catalog)
+                   projects, approval, history, catalog, retired)
 
 
 @dataclass(frozen=True)

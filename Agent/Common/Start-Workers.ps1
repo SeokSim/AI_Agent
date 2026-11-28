@@ -1,6 +1,13 @@
 ﻿# Start the configured Slack workers and verify one connected worker per role.
-[CmdletBinding()]
-param()
+[CmdletBinding(DefaultParameterSetName='Recover')]
+param(
+    [Parameter(Mandatory, ParameterSetName='Inspect')][switch]$InspectOnly,
+    [Parameter(Mandatory, ParameterSetName='Release')][string]$RestartRole,
+    [Parameter(Mandatory, ParameterSetName='Release')][int]$ExpectedProcessId,
+    [Parameter(Mandatory, ParameterSetName='Release')][long]$ExpectedStartMs,
+    [Parameter(Mandatory, ParameterSetName='Release')][long]$DeployedAfterMs,
+    [switch]$AsJson
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -26,7 +33,13 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
     $executable = if ($modernShell) { $modernShell.Source }
                   elseif ($packages.Runtime) { Join-Path $packages.Runtime 'dependencies\native\powershell\pwsh.exe' }
     if (-not $executable -or -not [IO.File]::Exists($executable)) { throw 'PowerShell 7 or the installed Codex runtime is required.' }
-    & $executable -NoLogo -NoProfile -File $PSCommandPath
+    $forward = @(if ($InspectOnly) { '-InspectOnly' }
+                 if ($RestartRole) {
+                     '-RestartRole'; $RestartRole; '-ExpectedProcessId'; [string]$ExpectedProcessId
+                     '-ExpectedStartMs'; [string]$ExpectedStartMs; '-DeployedAfterMs'; [string]$DeployedAfterMs
+                 }
+                 if ($AsJson) { '-AsJson' })
+    & $executable -NoLogo -NoProfile -NonInteractive -File $PSCommandPath @forward
     if ($LASTEXITCODE -ne 0) { throw "Worker recovery exited with code $LASTEXITCODE." }
     return
 }
@@ -45,7 +58,7 @@ $runtimeRoot = Join-Path $PSScriptRoot '.runtime'
 [IO.Directory]::CreateDirectory($runtimeRoot) | Out-Null
 
 $workers = [ordered]@{
-    Agent_Builder       = @('serve.pid', 'builder.log', 'Socket Mode 연결 완료')
+    Agent_Builder       = @('serve.pid', 'builder.log', 'Socket Mode 연결 완료', 'builder.py')
     Project_Lead        = @('worker.pid', 'agent.log', 'Socket Mode 연결 완료')
     Project_Manager     = @('server.pid', 'project_manager.log', 'Socket Mode 시작')
     Position_Analyst    = @('serve.pid', 'position-analyst.log', 'Socket Mode 연결 완료', 'slack_bot.py')
@@ -54,8 +67,11 @@ $workers = [ordered]@{
     Policy_Manager      = @('slack\worker.pid', 'slack\agent.log', 'Socket Mode 연결 완료')
     Records_Coordinator = @('worker.pid', 'agent.log', 'Slack Socket Mode 확인')
 }
+if ($RestartRole -and ($RestartRole -cnotin $workers.Keys -or $ExpectedProcessId -lt 0 -or
+    $ExpectedStartMs -lt 0 -or $DeployedAfterMs -le 0)) { throw 'Invalid release worker selection.' }
 
 $roles = foreach ($name in $workers.Keys) {
+    if ($RestartRole -and $name -cne $RestartRole) { continue }
     $folder = Join-Path $agentRoot $name
     $runtime = Join-Path $folder '.runtime'
     $spec = $workers[$name]
@@ -131,7 +147,25 @@ try {
     if ($extraPath.Count) { $env:Path = ($extraPath -join ';') + ';' + $originalPath }
     $actions = @{}
     foreach ($role in $roles) {
+        if ($InspectOnly) { $actions[$role.Name] = 'inspected'; continue }
         $state = Get-WorkerState $role @(Get-PythonProcesses)
+        if ($RestartRole) {
+            if ($state.Trees -gt 1 -or ($state.Trees -eq 1 -and -not $state.Process)) {
+                throw "Verify the existing process and PID for $RestartRole."
+            }
+            if ($state.Process) {
+                $started = ([DateTimeOffset]$state.Process.CreationDate).ToUnixTimeMilliseconds()
+                if ($state.Process.ProcessId -ne $ExpectedProcessId -or $started -ne $ExpectedStartMs) {
+                    # A previous invocation may already have restarted the worker before losing its receipt.
+                    if ($started -lt $DeployedAfterMs) { throw "Unexpected older process for $RestartRole." }
+                    $actions[$role.Name] = 'kept-new'
+                    continue
+                }
+            }
+            & $role.StartScript -Action Restart | Out-Null
+            $actions[$role.Name] = 'restart-requested'
+            continue
+        }
         if ($state.Trees -gt 0) {
             $actions[$role.Name] = 'kept'
             continue
@@ -163,15 +197,21 @@ try {
                 Pid = $verifiedPid
                 Status = $status
                 SocketStarted = $socketStart
+                StartMs = if ($worker) { ([DateTimeOffset]$worker.CreationDate).ToUnixTimeMilliseconds() } else { 0 }
+                SocketMs = if ($socketStart) { ([DateTimeOffset]$socketStart).ToUnixTimeMilliseconds() } else { 0 }
             }
         })
         $pending = @($results | Where-Object Status -ne 'connected')
-        if ($pending.Count -eq 0) { break }
+        if ($InspectOnly -or $pending.Count -eq 0) { break }
         if ($connectionWait.Elapsed.TotalSeconds -lt 45) { Start-Sleep -Seconds 1 }
     } while ($connectionWait.Elapsed.TotalSeconds -lt 45)
 
-    $results
-    if ($pending.Count -gt 0) {
+    if ($AsJson) {
+        ConvertTo-Json -InputObject @($results | Select-Object Role,Workers,Pid,Status,StartMs,SocketMs) -Compress
+    } else {
+        $results | Select-Object Role,Action,Workers,Pid,Status,SocketStarted
+    }
+    if (-not $InspectOnly -and $pending.Count -gt 0) {
         $logs = ($roles | Where-Object Name -in $pending.Role | ForEach-Object { $_.Log }) -join [Environment]::NewLine
         throw "Slack recovery was not verified for every role. Check these logs:$([Environment]::NewLine)$logs"
     }

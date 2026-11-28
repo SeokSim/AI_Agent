@@ -36,6 +36,7 @@ class Slack:
         from slack_sdk import WebClient
 
         self.scope = scope.slack
+        self.legacy_channel_retired = scope.legacy_channel_retired
         self.client = WebClient(token=bot_token, timeout=15, retry_handlers=[])
         auth = self.client.auth_test()
         self.channel, self.bot, self.user = self.scope["channel_id"], auth.get("bot_id"), auth.get("user_id")
@@ -46,16 +47,21 @@ class Slack:
         if (bot.get("app_id") != self.scope["app_id"] or bot.get("user_id") != self.user
                 or bot.get("name") != "Records_Coordinator"):
             raise Review("Slack 앱 ID, 봇 이름과 전용 토큰을 확인해 주세요.")
-        info = self.client.conversations_info(channel=self.channel)["channel"]
-        if (info.get("name") != self.scope["channel_name"] or not info.get("is_private")
-                or any(info.get(k) for k in ("is_shared", "is_ext_shared", "is_org_shared", "is_archived"))):
-            raise Review("지정된 활성 비공개 Slack 채널을 확인해 주세요.")
         expected = {self.user, self.scope["user_id"]}
         for bot_id, sender in scope.senders.items():
             profile = self.client.bots_info(bot=bot_id)["bot"]
             if profile.get("name") != sender.role or not profile.get("user_id") or bot_id == self.bot:
                 raise Review(f"발신 봇과 역할 표시명을 확인해 주세요 ({sender.role}).")
             expected.add(profile["user_id"])
+        if self.legacy_channel_retired:
+            # The original channel ID still identifies historical receipts. Only the
+            # active, fully validated history channel can receive new change records.
+            self.bind_change_history(scope.change_history)
+            return
+        info = self.client.conversations_info(channel=self.channel)["channel"]
+        if (info.get("name") != self.scope["channel_name"] or not info.get("is_private")
+                or any(info.get(k) for k in ("is_shared", "is_ext_shared", "is_org_shared", "is_archived"))):
+            raise Review("지정된 활성 비공개 Slack 채널을 확인해 주세요.")
         expected.difference_update(self.pages(self.client.conversations_members, "members"))
         if expected:
             raise Review("비공개 채널에 지정 사용자와 등록된 봇을 추가해 주세요.")
@@ -159,12 +165,14 @@ class Worker:
         event = payload.get("event") or {}
         if not isinstance(event, dict):
             return
+        resolve = event.get("type") == "message_metadata_posted"
+        channel = event.get("channel_id" if resolve else "channel")
+        if self.scope.legacy_channel_retired and channel == cfg["channel_id"]:
+            return
         kind, data = metadata(event)
         if kind == REQUEST:
             self.lead.intake(payload, event, data)
             return
-        resolve = event.get("type") == "message_metadata_posted"
-        channel = event.get("channel_id" if resolve else "channel")
         history = self.history_for(channel)
         if not history and channel != cfg["channel_id"]:
             return
@@ -217,6 +225,8 @@ class Worker:
     def deliver(self):
         for key, reply in self.store.states("reply"):
             channel = reply.get("channel", self.slack.channel)
+            if self.scope.legacy_channel_retired and channel == self.slack.channel:
+                continue
             history = self.history_for(channel)
             if (reply["scope"] != self.scope.version or reply.get("next", 0) > time.time()
                     or (channel != self.slack.channel and not history)):
@@ -560,6 +570,12 @@ class Worker:
             self.store.finish(job["id"])
             return True
         event = json.loads(job["payload"])
+        channel = (event["lead_record"].get("channel_id") if "lead_record" in event
+                   else event.get("channel", self.slack.channel))
+        if self.scope.legacy_channel_retired and channel == self.slack.channel:
+            self.store.put("scope_review", job["id"], {"scope": job["scope"], "retired_channel": channel})
+            self.store.finish(job["id"])
+            return True
         if "lead_record" in event:
             try:
                 self.lead.process(event)
@@ -571,7 +587,6 @@ class Worker:
                 return True
             self.store.finish(job["id"])
             return True
-        channel = event.get("channel", self.slack.channel)
         history = self.history_for(channel)
         if channel != self.slack.channel and (not history or history.version != event.get("history_scope")):
             LOG.warning("Event requires previous approved history scope (%s)", job["id"])
@@ -633,7 +648,9 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
     socket = SocketModeClient(app_token=app_token, web_client=slack.client, auto_reconnect_enabled=True, concurrency=1)
     hello, valid, wake = threading.Event(), threading.Event(), threading.Event()
     serving = worker is not None or workspace_only
-    workspace = WorkspaceTools("Records_Coordinator", runtime, slack.client, slack.scope) if serving else None
+    retired = slack.legacy_channel_retired is True
+    workspace = (WorkspaceTools("Records_Coordinator", runtime, slack.client, slack.scope)
+                 if serving and not retired else None)
     mentions = (MentionMeeting("Records_Coordinator", runtime, slack.client, {**slack.scope, "bot_user_id": slack.user},
                                executable=executable)
                 if serving else None)
@@ -641,6 +658,8 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
         worker.lead.documents = mentions.documents
 
     def may_publish(row):
+        if retired and row["channel"] == slack.channel:
+            return False
         audience = room(slack.scope["team_id"], slack.scope["user_id"], row["channel"])
         return bool(audience and row["role"] in audience[0] and scope_stamp(*audience) == row["stamp"])
 
@@ -657,8 +676,11 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             if frame.type == "events_api":
                 if not valid.is_set() or not serving:
                     return
-                if not workspace.accept(frame.payload) and not mentions.accept(frame.payload) and worker is not None:
-                    worker.intake(frame.payload)
+                event = frame.payload.get("event") or {}
+                channel = event.get("channel_id" if event.get("type") == "message_metadata_posted" else "channel")
+                if not (retired and channel == slack.channel):
+                    if not (workspace and workspace.accept(frame.payload)) and not mentions.accept(frame.payload) and worker:
+                        worker.intake(frame.payload)
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=frame.envelope_id))
             wake.set()
         except Exception as error:
@@ -672,7 +694,7 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             raise Review("Socket Mode의 앱 ID와 앱 수준 토큰을 확인해 주세요.")
         LOG.info("Slack Socket Mode 확인")
         while serving and not (runtime / "stop").exists():
-            if valid.is_set() and (workspace.process_next() or (worker and (worker.deliver() or worker.process()))
+            if valid.is_set() and ((workspace and workspace.process_next()) or (worker and (worker.deliver() or worker.process()))
                                    or mentions.process_next()
                                    or (worker and mentions.documents.publish(slack.scope["team_id"],
                                                                             worker.meetings.notion, may_publish,
