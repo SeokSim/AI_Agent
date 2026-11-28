@@ -273,6 +273,76 @@ class MeetingTest(unittest.TestCase):
         self.pump(engine)
         self.assertFalse(self.client.posts)
 
+    def configure_review_relay(self):
+        data = json.loads(self.registry.read_text())
+        data["chatgpt_review"] = {"channel_id": "C1", "app_id": "A8"}
+        data["channels"]["C3"] = list(ROLES)
+        self.registry.write_text(json.dumps(data))
+
+    def test_relay_is_opt_in_and_only_addresses_lead_in_the_registered_room(self):
+        lead = self.engine()
+        policy = self.engine("Policy_Manager")
+        message = self.person("<@U1> <@U2> 의견을 요청해줘\n보낸 앱 <@U8>")
+        message["app_id"] = "A8"
+        self.assertFalse(lead.accept(self.event(message)))
+        self.configure_review_relay()
+        for variant in ({"user": "U9"}, {"app_id": "A9"}, {"bot_id": "B9"}, {"hidden": True},
+                        {"edited": {"user": HUMAN}}, {"subtype": "message_changed"}, {"channel": "C3"},
+                        {"text": "무엇이 좋을까?\n> <@U1>"}, {"text": "<@U1> 프로젝트 승인 P 안건"},
+                        {"text": "<@U1> 회의 상태\n보낸 앱 <@U8>"}, {"text": "<@U1> 결정 Q-123-1 A"}):
+            with self.subTest(variant=variant):
+                self.assertFalse(lead.accept(self.event({**message, **variant})))
+        self.assertFalse(policy.accept(self.event(message, "A2")))
+        with closing(sqlite3.connect(self.project_db)) as db, db:
+            db.execute("CREATE TABLE lead_meetings(channel,thread)")
+            db.execute("INSERT INTO lead_meetings VALUES('C1',?)", (ROOT,))
+        self.assertFalse(lead.accept(self.event(message)))
+
+    def test_relay_history_is_revalidated_and_duplicate_events_only_start_one_review(self):
+        self.configure_review_relay()
+        lead = self.engine()
+        message = self.person("<@U1> 정책 담당에게 사전자료 검토를 부탁해줘.")
+        message["app_id"] = "A8"
+        self.assertTrue(lead.accept(self.event(message)))
+        self.client.messages[0] = {**message, "edited": {"user": HUMAN}}
+        self.pump(lead)
+        self.assertFalse(self.calls)
+        next_message = self.person("<@U1> 사전자료의 예외 기준을 물어줘.\n보낸 앱 <@U8>", ts=SECOND, thread=ROOT)
+        next_message["app_id"] = "A8"
+        for kind in ("message", "app_mention"):
+            self.assertTrue(lead.accept(self.event({**next_message, "type": kind})))
+        self.answer.update(ask_role="Policy_Manager", question="어떤 예외를 둬야 하나요?")
+        self.pump(lead)
+        self.pump(self.engine())
+        self.assertEqual(len(self.client.posts), 1)
+        handoff = self.client.posts[0]
+        self.assertEqual(handoff["metadata"]["event_payload"]["origin"], SECOND)
+        policy = self.engine("Policy_Manager")
+        self.client.identity = POLICY
+        self.answer.update(ask_role="", question="")
+        self.assertTrue(policy.accept(self.event(handoff, "A2")))
+        self.pump(policy)
+        self.assertEqual(len(self.client.posts), 2)
+        self.assertEqual(self.calls[-1][0], "Policy_Manager")
+        self.assertIn({"speaker": "사용자", "text": next_message["text"]}, self.calls[-1][1])
+
+    def test_relay_must_still_match_the_app_in_history_and_a_private_room(self):
+        self.configure_review_relay()
+        lead = self.engine()
+        message = self.person("<@U1> 의견을 줘.")
+        message["app_id"] = "A8"
+        self.assertTrue(lead.accept(self.event(message)))
+        del message["app_id"]
+        self.pump(lead)
+        self.assertFalse(self.calls)
+        later = self.person("<@U1> 다른 기준도 확인해줘.", ts=SECOND, thread=ROOT)
+        later["app_id"] = "A8"
+        self.assertTrue(lead.accept(self.event(later)))
+        self.client.private = False
+        self.pump(lead)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.client.posts)
+
     def test_recovery_observes_posted_opinion_after_lost_response_without_reposting(self):
         engine = self.engine()
         self.client.drop_response = True
