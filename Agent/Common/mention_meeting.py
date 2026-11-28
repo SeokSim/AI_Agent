@@ -82,6 +82,23 @@ def sender(message, roster):
                  and app == identity["app_id"] and message.get("user") in (None, identity["bot_user_id"])), None)
 
 
+def assigned_question(message, roster, role):
+    """Read the role's question from a targeted Lead post, including its actual Slack mention."""
+    kind, note = metadata(message)
+    recipients = note.get("review_roles")
+    if (kind != OPINION or sender(message, roster) != "Project_Lead"
+            or not isinstance(recipients, list) or not recipients or role not in recipients
+            or any(not isinstance(r, str) or r not in roster or r == "Project_Lead" for r in recipients)
+            or len(recipients) != len(set(recipients))):
+        return ""
+    text = message.get("text", "")
+    if mentions(text) != {roster[r]["bot_user_id"] for r in recipients}:
+        return ""
+    pattern = r"^<@" + re.escape(roster[role]["bot_user_id"]) + r"(?:\|[^>]+)?>[ \t]+([^\r\n]+)$"
+    lines = re.findall(pattern, text, re.M)
+    return lines[0] if len(lines) == 1 else ""
+
+
 def scope_stamp(roster, people):
     snapshot = json.dumps([roster, sorted(people)], sort_keys=True).encode()
     return hashlib.sha256(snapshot).hexdigest()
@@ -95,6 +112,23 @@ def plain_opinion(text):
 def is_person(message, people):
     return (message.get("user") in people and not message.get("bot_id") and not message.get("app_id")
             and message.get("subtype") in (None, "file_share", "thread_broadcast") and not message.get("hidden"))
+
+
+def is_relayed_review(message, owner, roster, app_id):
+    """An owner-attributed connector message may ask Lead for discussion in its bound room."""
+    if (not app_id or message.get("app_id") != app_id or message.get("user") != owner
+            or message.get("bot_id") or message.get("bot_profile") or message.get("hidden")
+            or message.get("edited") or message.get("subtype") is not None):
+        return False
+    text = message.get("text")
+    lead = roster.get("Project_Lead", {}).get("bot_user_id")
+    if not isinstance(text, str) or not lead or lead not in mentions(text):
+        return False
+    # Slack can append a connector attribution line to an otherwise exact command.
+    first = text.strip().splitlines()[0]
+    command = MENTION.sub("", first).strip()
+    return (not formal_request(text) and not formal_request(first)
+            and not re.match(r"^프로젝트 (?:승인|재시도|제안)(?:\s|$)", command))
 
 
 def chat_only(text):
@@ -223,6 +257,19 @@ class MentionMeeting:
             return None
         return roster, people
 
+    def review_app(self, channel):
+        try:
+            data = json.loads(self.registry.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return None
+        review = data.get("chatgpt_review")
+        if (not isinstance(review, dict) or review.get("channel_id") != channel
+                or data.get("team_id") != self.scope["team_id"] or data.get("user_id") != self.scope["user_id"]
+                or "Project_Lead" not in data.get("channels", {}).get(channel, [])):
+            return None
+        app_id = review.get("app_id")
+        return app_id if isinstance(app_id, str) and re.fullmatch(r"A[A-Z0-9]+", app_id) else None
+
     def formal_thread(self, channel, thread):
         if not self.projects.is_file():
             return False
@@ -238,7 +285,9 @@ class MentionMeeting:
         event = payload.get("event") or {}
         kind, data = metadata(event)
         via_metadata = event.get("type") == "message_metadata_posted"
-        if via_metadata and kind == OPINION and data.get("to") == self.role:
+        review_roles = data.get("review_roles")
+        assigned = isinstance(review_roles, list) and self.role in review_roles
+        if via_metadata and kind == OPINION and (data.get("to") == self.role or assigned):
             channel, ts, thread = event.get("channel_id"), event.get("message_ts"), data.get("thread")
             if event.get("team_id") != self.scope["team_id"]:
                 return False
@@ -275,12 +324,19 @@ class MentionMeeting:
         if not audience:
             return False
         roster, people = audience
+        received_app = None
         if via_metadata:
             author_app = event.get("app_id")
+            if assigned and author_app != roster.get("Project_Lead", {}).get("app_id"):
+                return False
             if not any(item["app_id"] == author_app for item in roster.values()):
                 return False
         elif not is_person(event, people) and not sender(event, roster):
-            return False
+            if (self.role != "Project_Lead" or not is_relayed_review(
+                    event, self.scope["user_id"], roster, self.review_app(channel))
+                    or self.formal_thread(channel, thread)):
+                return False
+            received_app = event["app_id"]
         with self.db() as db:
             if is_person(event, people) and targets:
                 db.execute("""INSERT INTO thread_address VALUES(?,?,?,?,?,?)
@@ -288,8 +344,9 @@ class MentionMeeting:
                             WHERE excluded.ts>=thread_address.ts""", (*thread_key, ts, targets == {bot_user}))
                 if bot_user not in targets:
                     return False
-            db.execute("INSERT OR IGNORE INTO turns(app,team,channel,ts,thread,state) VALUES(?,?,?,?,?,'queued')",
-                       (self.scope["app_id"], self.scope["team_id"], channel, ts, thread))
+            db.execute("INSERT OR IGNORE INTO turns(app,team,channel,ts,thread,state,response) VALUES(?,?,?,?,?,'queued',?)",
+                       (self.scope["app_id"], self.scope["team_id"], channel, ts, thread,
+                        json.dumps({"received_review_app": received_app}) if received_app else None))
         return True
 
     def messages(self, row, latest=None):
@@ -309,16 +366,18 @@ class MentionMeeting:
         current = root = None
         latest_target, addressed_at, answered = None, "", False
         addressed = {}
+        app_id = self.review_app(row["channel"])
         for message in self.messages(row, latest=row["ts"]):
             if message["ts"] > row["ts"]:
                 continue
-            human = is_person(message, people)
+            relayed = is_relayed_review(message, self.scope["user_id"], roster, app_id)
+            human = is_person(message, people) or relayed
             author = "사용자" if human else sender(message, roster)
             if not author:
                 continue
             part = {"speaker": author, "text": message.get("text", "")[:3200]}
             if human:
-                targets = mentions(message.get("text", ""))
+                targets = {roster["Project_Lead"]["bot_user_id"]} if relayed else mentions(message.get("text", ""))
                 if targets:
                     latest_target = next(iter(targets)) if len(targets) == 1 else None
                     addressed_at, answered = message["ts"], False
@@ -328,7 +387,7 @@ class MentionMeeting:
                 # Only the real sole addressee's reply opens the floor to unmentioned follow-ups.
                 if (latest_target and kind == OPINION and note.get("thread") == row["thread"]
                         and str(note.get("trigger", "")) >= addressed_at):
-                    if roster[author]["bot_user_id"] == latest_target and not note.get("to"):
+                    if roster[author]["bot_user_id"] == latest_target and not (note.get("to") or note.get("review_roles")):
                         answered = True
                     else:
                         latest_target, answered = None, False
@@ -340,8 +399,17 @@ class MentionMeeting:
                 current = message
         if current is None or formal_request(current.get("text", "")):
             return None
-        direct = is_person(current, people)
+        relayed = is_relayed_review(current, self.scope["user_id"], roster, app_id)
+        options = json.loads(row["response"]) if row["response"] else {}
+        if options.get("received_review_app") and (not relayed or options["received_review_app"] != app_id):
+            return None
+        if relayed:
+            if self.role != "Project_Lead" or self.formal_thread(row["channel"], row["thread"]):
+                return None
+            self.check_private(row["channel"])
+        direct = is_person(current, people) or relayed
         own = self.scope["bot_user_id"]
+        question_for_role = ""
         if direct:
             closing = closing_request(current["text"]) and not mentions(current["text"])
             if closing and self.role != "Project_Lead":
@@ -353,8 +421,10 @@ class MentionMeeting:
         else:
             role = sender(current, roster)
             kind, note = metadata(current)
+            question_for_role = assigned_question(current, roster, self.role)
+            targeted = bool(question_for_role) if "review_roles" in note else note.get("to") == self.role
             if (not role or role == self.role or own not in mentions(current.get("text", ""))
-                    or kind != OPINION or note.get("to") != self.role
+                    or kind != OPINION or not targeted
                     or note.get("thread") != row["thread"] or note.get("trigger") != note.get("origin")
                     or not TS.fullmatch(str(note.get("origin", ""))) or not row["thread"] <= note["origin"] < row["ts"]):
                 return None
@@ -363,12 +433,27 @@ class MentionMeeting:
                 return None
         targets = mentions(current["text"])
         available = [r for r, identity in roster.items() if identity["bot_user_id"] not in targets and r != self.role]
-        context = ([root] if root else []) + list(history)
-        try:
-            answer = self.respond(self.role, context, available, direct, self.runtime)
-        except (RuntimeError, OSError, ValueError) as error:
-            LOG.warning("회의 의견 생성 실패 (%s)", type(error).__name__)
-            answer = {"reply": "지금은 제 의견을 생성하지 못했습니다. 잠시 후 이 스레드에서 다시 불러 주세요."}
+        questions = options.get("review_questions")
+        if questions:
+            if not relayed or not set(questions) <= set(available):
+                return None
+            text = ("공통 사전자료를 읽고 아래 질문을 각각 검토해 주세요. 근거와 의견을 같은 회의 자료에 "
+                    "정리한 뒤 이 스레드에 요약과 문서 링크를 공유해 주세요.")
+            for role, question in questions.items():
+                text += f"\n\n<@{roster[role]['bot_user_id']}> {question}"
+            return {"text": text, "_work": "chat", "metadata": {"event_type": OPINION, "event_payload": {
+                "trigger": row["ts"], "origin": row["ts"], "thread": row["thread"], "to": "",
+                "review_roles": list(questions), "stage": "opinion"}}}
+        if question_for_role:
+            # The document worker reads the source next. An acknowledgement cannot assess its contents or access.
+            answer = {"reply": "담당 질문을 받았습니다.", "mode": "material"}
+        else:
+            context = ([root] if root else []) + list(history)
+            try:
+                answer = self.respond(self.role, context, available, direct, self.runtime)
+            except (RuntimeError, OSError, ValueError) as error:
+                LOG.warning("회의 의견 생성 실패 (%s)", type(error).__name__)
+                answer = {"reply": "지금은 제 의견을 생성하지 못했습니다. 잠시 후 이 스레드에서 다시 불러 주세요."}
         # Model output may quote a user mention; only the authorized handoff can ping another app.
         text = plain_opinion(answer["reply"])[:2800]
         target = answer.get("ask_role") if direct and answer.get("ask_role") in available else None
@@ -380,9 +465,9 @@ class MentionMeeting:
         mode = answer.get("mode", "chat")
         if mode == "chat" and COMMITMENT.search(text) and not chat_only(current["text"]):
             mode = "material"
-        if not direct and mode == "minutes":
+        if (not direct or relayed) and mode == "minutes":
             mode = "material"
-        if direct and closing_request(current["text"]):
+        if direct and not relayed and closing_request(current["text"]):
             mode = "minutes"
         if chat_only(current["text"]):
             mode = "chat"
@@ -402,12 +487,14 @@ class MentionMeeting:
 
     def build_document(self, row, audience, mode):
         roster, people = audience
+        app_id = self.review_app(row["channel"])
         messages = []
+        request = ""
         private_turns = set()
         for message in self.messages(row, latest=row["ts"]):
             if message["ts"] > row["ts"]:
                 continue
-            human = is_person(message, people)
+            human = is_person(message, people) or is_relayed_review(message, self.scope["user_id"], roster, app_id)
             author = "사용자" if human else sender(message, roster)
             if not author or message.get("edited") and message["ts"] == row["ts"]:
                 continue
@@ -418,6 +505,8 @@ class MentionMeeting:
             if not human and any(metadata(message)[1].get(k) in private_turns for k in ("trigger", "origin")):
                 continue
             if message.get("text"):
+                if message["ts"] == row["ts"]:
+                    request = assigned_question(message, roster, self.role) or message["text"]
                 messages.append({"speaker": author, "ts": message["ts"], "text": message["text"],
                                  "files": [f["id"] for f in message.get("files", []) if human and
                                            re.fullmatch(r"F[A-Z0-9]+", str(f.get("id", "")))]})
@@ -425,7 +514,33 @@ class MentionMeeting:
             raise MissingMaterial("검토를 요청한 원문이 변경되었거나 사라졌습니다. 현재 기준을 알려 주세요.")
         previous = self.documents.source_page(row["team"], row["channel"], row["thread"])
         materials = source_material(messages, self.client, row["channel"], self.runtime, self.executable, previous)
-        return write_paper(self.role, mode, materials, messages[-1]["text"], self.research)
+        return write_paper(self.role, mode, materials, request, self.research)
+
+    def replay_review(self, channel, thread, trigger, questions):
+        """Enqueue one previously sent review comment with its explicitly requested role questions."""
+        if (self.role != "Project_Lead" or not TS.fullmatch(str(thread)) or not TS.fullmatch(str(trigger))
+                or trigger <= thread or not isinstance(questions, dict) or not questions):
+            return False
+        app = self.review_app(channel)
+        audience = self.audience(channel)
+        if not app or not audience or self.formal_thread(channel, thread):
+            return False
+        roster, _ = audience
+        if any(role not in roster or role == self.role or not isinstance(q, str) or not q.strip()
+               or len(q) > 450 or len(q.splitlines()) != 1 or "<" in q or ">" in q for role, q in questions.items()):
+            raise ValueError("등록된 참여 역할마다 한 줄의 검토 질문을 지정해 주세요.")
+        self.check_private(channel)
+        source = next((msg for msg in self.messages({"channel": channel, "thread": thread}, latest=trigger)
+                       if msg["ts"] == trigger and msg.get("thread_ts") == thread), None)
+        if (not source or not is_relayed_review(source, self.scope["user_id"], roster, app)
+                or chat_only(source["text"])
+                or any(roster[role]["bot_user_id"] in mentions(source["text"]) for role in questions)):
+            return False
+        options = json.dumps({"received_review_app": app, "review_questions": questions}, ensure_ascii=False)
+        with self.db() as db:
+            return bool(db.execute("""INSERT OR IGNORE INTO turns(app,team,channel,ts,thread,state,response)
+                               VALUES(?,?,?,?,?,'queued',?)""",
+                         (self.scope["app_id"], self.scope["team_id"], channel, trigger, thread, options)).rowcount)
 
     def resume_promised(self, channel, thread, trigger):
         """Resume an explicitly selected pre-upgrade reply without posting a second acknowledgement."""
@@ -563,5 +678,5 @@ class MentionMeeting:
             self.documents.track(row, self.role, False)
         with self.db() as db:
             db.execute("UPDATE turns SET state=?,response=?,due=?,tries=tries+1 WHERE rowid=?",
-                       (state, response if state in ("ready", "working", "waiting", "unknown") else None, time.time() + delay, row["rowid"]))
+                       (state, response if state in ("queued", "ready", "working", "waiting", "unknown") else None, time.time() + delay, row["rowid"]))
         return True

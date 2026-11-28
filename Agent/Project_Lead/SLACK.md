@@ -46,6 +46,8 @@
 
 상설 채널 설정은 Windows의 `Agent/Common/.runtime/meeting_channels.json`에 보관한다. `team_id`와 `user_id`는 워크스페이스와 지정 사용자를, `roles`는 영문 역할별 기존 앱의 `app_id`, `bot_id`, `bot_user_id`를 담는다. `channels`는 실제 비공개 채널 ID와 그 채널의 역할 명단을 연결한다. 다른 Windows 환경으로 복구할 때는 해당 설치의 앱·채널과 명단이 일치하는지 확인한다. 신규 프로젝트의 승인·참여 상태는 Lead의 기존 로컬 상태에 저장되며, 프로젝트마다 상설 채널 설정을 편집할 필요가 없다.
 
+지정 사용자가 ChatGPT에서 보낸 회의 요청을 받는 설치에서는 같은 로컬 설정의 `chatgpt_review.channel_id`에 비공개 **#전체-회의**를, `chatgpt_review.app_id`에 Slack이 확인한 ChatGPT 설치의 앱 ID를 지정한다. 이 경로에서는 실제 Project_Lead 멘션이 있는 일반 회의 요청을 받는다. 담당 역할은 Lead의 호출을 받은 뒤 원래 스레드에서 결과를 공유한다. 승인된 과거 댓글을 이어서 처리할 때는 그 댓글의 원래 스레드와 게시 시각으로 접수 이력을 확인한다.
+
 기존 구조화된 착수 형식도 지원한다. 예시 ID는 실제 프로젝트 ID로 바꾼다.
 
 ```text
