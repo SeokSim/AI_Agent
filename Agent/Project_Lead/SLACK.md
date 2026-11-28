@@ -103,7 +103,7 @@ Project_Lead가 승인된 비공개 프로젝트 채널에서 회의에 Project_
 수신 이벤트 이름은 lead_meeting_role_request_v1입니다. Slack의 실제 발신 app_id와 bot_id, team_id, channel과 실제 원문 thread_ts를 확인합니다. 원문 메타데이터의 recipient_app_id가 자기 앱이고 role이 Project_Coach인 요청만 처리합니다. 비공개 채널에 양쪽 봇이 참가하고 스레드 접근이 확인된 상태에서만 켭니다.
 
 요청 event_payload 예시
-{"project_id":"PRJ-42","agenda_id":"M-CEXAMPLE-1800000000000001","request_id":"R-demo","thread_ts":"1800000000.000001","role":"Project_Coach","sender_role":"Project_Lead","recipient_app_id":"ACOACH","agenda_url":"https://app.slack.com/archives/CEXAMPLE/p1800000000000001","question":"2시간에 할 수 있는 최소 검증은?","sources":"안건 스레드에 제시한 가상 비교표","constraints":"2시간, 가상 자료","expected":"실행안과 완료 기준","depends_on":[],"round":1}
+{"project_id":"PRJ-42","agenda_id":"M-CEXAMPLE-1800000000000001","request_id":"R-demo","thread_ts":"1800000000.000001","role":"Project_Coach","sender_role":"Project_Lead","recipient_app_id":"ACOACH","agenda_url":"<안건 원문의 Slack permalink>","question":"2시간에 할 수 있는 최소 검증은?","sources":"안건 스레드에 제시한 가상 비교표","constraints":"2시간, 가상 자료","expected":"실행안과 완료 기준","depends_on":[],"round":1}
 
 기존 역할의 판단 규칙과 사용자 직접 실행 원칙을 따른 답글을 같은 스레드에 자기 봇으로 게시합니다. event_type은 lead_meeting_role_reply_v1입니다. project_id·agenda_id·request_id·thread_ts·role을 원 요청대로 쓰고 conclusion·evidence·disagreement·impact를 보냅니다. 해당 이견이 없으면 disagreement에 "없음"을 씁니다.
 
@@ -115,7 +115,7 @@ Project_Lead가 승인된 비공개 프로젝트 채널에서 회의에 Project_
 
 ### Records_Coordinator 개발 채팅에 전달할 규격
 
-확인한 Records_Coordinator 구현은 지정 기록 채널에서 `회의록 <안건>`으로 회의 상태를 먼저 만들고 Slack 원문을 조회한다. Lead의 논리 질문 규격은 `records.meeting.question/v1`이다. Slack에서 사용하는 이벤트 이름은 최신 기록 담당 규격과 동일한 `records_meeting_question_v1`이다. `event_payload.schema`에는 논리 규격 ID, `id`에는 질문 ID, `thread_ts`에는 상위 메시지 시각, `question`에는 실제 본문에 포함된 질문을 담는다. [기록 운영지침](../Records_Coordinator/OPERATIONS.md) · [기록 질문 검증](../Records_Coordinator/meetings.py) · [기록 채널과 시작 조건](../Records_Coordinator/slack_runtime.py)
+현재 운영에서는 기록 봇이 초대된 프로젝트의 원래 안건 스레드로 `lead_meeting_record_request_v1`을 보낸다. 기록 봇이 그 스레드에서 질문과 지정 사용자의 결정을 대조한다. `회의록 <안건>`으로 먼저 시작하는 절차는 옛 전용 채널을 유지하는 환경의 수동 기록에만 적용한다. Lead의 논리 질문 규격은 `records.meeting.question/v1`이다. Slack에서 사용하는 이벤트 이름은 최신 기록 담당 규격과 동일한 `records_meeting_question_v1`이다. `event_payload.schema`에는 논리 규격 ID, `id`에는 질문 ID, `thread_ts`에는 상위 메시지 시각, `question`에는 실제 본문에 포함된 질문을 담는다. [기록 운영지침](../Records_Coordinator/OPERATIONS.md) · [기록 질문 검증](../Records_Coordinator/meetings.py) · [기록 채널과 시작 조건](../Records_Coordinator/slack_runtime.py)
 
 같은 작업공간의 정식 기록 모드에서 `Records_Coordinator`를 착수 제안의 `역할:`에 포함한다. 지정 사용자의 승인과 기존 기록 봇의 비공개 채널 멤버십을 확인하면, 기록 담당은 그 프로젝트의 로컬 승인 상태를 읽어 연결한다. `meeting_roles.Records_Coordinator`는 이미 설치된 기록 봇의 신원을 고정하고, 프로젝트 지정 목록을 생략하면 해당 역할의 초대가 명시적으로 승인된 프로젝트에서 발신할 수 있다. 기존 프로젝트에 역할을 추가하려면 `프로젝트 제안`에 정확한 `기존채널:` ID와 기존·추가 역할 전체를 명시하여 새 승인 코드를 받는다.
 

@@ -4,7 +4,7 @@ Agent_Builder, Application_Writer, Policy_Manager, Position_Analyst, Project_Coa
 
 ## 사용 방법
 
-지정 사용자가 역할의 전용 비공개 채널에서 요청한다. 답변과 문서 링크는 요청이 있는 스레드로 돌려준다.
+지정 사용자가 기록 담당 외 일곱 역할의 전용 비공개 채널에서 요청하면 해당 봇이 같은 스레드에 답한다. Records_Coordinator의 옛 전용 채널은 종료됐다. 기록 담당의 일반 문서 도구는 아래 로컬 명령으로 사용한다. 공식 변경은 `#code-history`, 프로젝트 회의록은 승인된 프로젝트 스레드에서 처리한다. [기록 담당 Slack 안내](../Records_Coordinator/SLACK.md#기존-기록-채널-종료)
 
 | Slack 명령 | 동작 |
 | --- | --- |
