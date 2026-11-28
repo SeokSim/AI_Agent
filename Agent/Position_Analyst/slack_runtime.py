@@ -202,12 +202,14 @@ def socket_client(client, app_token, scope):
     return socket, hello, valid
 
 
-def serve(runtime, service, app_token, *, role="Position_Analyst"):
+def serve(runtime, service, app_token, *, role="Position_Analyst", meeting_receiver=None, executable=None):
+    from Agent.Common.mention_meeting import MentionMeeting
     from Agent.Common.workspace_tools import WorkspaceTools
     from slack_sdk.socket_mode.response import SocketModeResponse
 
     service.store.recover()
     workspace = WorkspaceTools(role, runtime, service.client, service.scope)
+    mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable)
     socket, hello, valid_socket = socket_client(service.client, app_token, service.scope)
     signal = threading.Event()
     shutdown = threading.Event()
@@ -217,7 +219,9 @@ def serve(runtime, service, app_token, *, role="Position_Analyst"):
             if request.type == "events_api":
                 if not valid_socket.is_set():
                     return
-                if not workspace.accept(request.payload):
+                if (not workspace.accept(request.payload)
+                        and not (meeting_receiver and meeting_receiver.receive(request.payload))
+                        and not mentions.accept(request.payload)):
                     service.receive(request.payload)
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
             signal.set()
@@ -226,7 +230,8 @@ def serve(runtime, service, app_token, *, role="Position_Analyst"):
 
     def analyze():
         while not shutdown.is_set() and not (runtime / "stop").exists():
-            if not workspace.process_next() and not service.analyze_next():
+            if (not workspace.process_next() and not (meeting_receiver and meeting_receiver.process_next())
+                    and not mentions.process_next() and not service.analyze_next()):
                 signal.wait(0.5)
                 signal.clear()
 
@@ -313,7 +318,7 @@ def main():
                 analyst.login()
                 store = Store(runtime / "slack.sqlite3")
                 store.bind(encode({k: scope[k] for k in ("team_id", "app_id", "bot_user_id", "channel_id", "user_id")}))
-                serve(runtime, Service(store, client, bot_token, scope, analyst), app_token)
+                serve(runtime, Service(store, client, bot_token, scope, analyst), app_token, executable=analyst.binary)
             finally:
                 (runtime / "serve.pid").unlink(missing_ok=True)
     except Exception as error:
