@@ -44,7 +44,7 @@ def bot_app(event):
 
 
 class Meetings:
-    def __init__(self, base, client, scope, model, role_config, *, directory_roles=None):
+    def __init__(self, base, client, scope, model, role_config, *, directory_roles=None, documents=None):
         self.state = MeetingStore(base)
         state_dir = Path(base.path).resolve().parent
         if state_dir == Path(__file__).resolve().parent / ".runtime":
@@ -52,6 +52,7 @@ class Meetings:
         else:
             self.numbers = DisplayNumbers(state_dir / "display-numbers.sqlite3")
         self.scope, self.client, self.model = scope, client, model
+        self.documents = documents
         self.roles = trusted_roles(role_config, scope)
         directory = {role: {k: identity[k] for k in ("app_id", "bot_id", "bot_user_id")}
                      for role, identity in (directory_roles or {}).items() if role != "Project_Lead"}
@@ -513,6 +514,9 @@ class Meetings:
                        "display_id": display_id,
                        "stage": "agenda", "requests": {}, "results": {}, "decision_log": [], "record": None,
                        "round": 1, "followup": False, "question": None}
+            if self.documents is not None and spec["tasks"]:
+                meeting.update(paper_workflow=1, project_name=project["body"].get("title") or project["name"],
+                               paper_results={}, peer_results={})
             self.save(db, meeting)
             roles = ", ".join(spec["tasks"]) or "Project_Lead"
             material = spec.get("pre_read")
@@ -557,10 +561,20 @@ class Meetings:
                    "depends_on": prior, "round": 2 if followup else 1}
         if meeting.get("pre_read"):
             payload["pre_read"] = meeting["pre_read"]
+        prompt = ""
+        if meeting.get("paper_workflow"):
+            payload.update(paper_workflow=1, project_name=meeting["project_name"], agenda_title=meeting["title"])
+            if meeting.get("paper_phase") == "peers":
+                payload.update(paper_phase="peers", round=2,
+                               peer_papers={name: {"url": item["paper_url"], "ts": item["request_ts"]}
+                                            for name, item in meeting["paper_results"].items()})
+                prompt = "\n상호 검토 · 같은 안건의 참여 문서를 읽고 상대의 근거가 판단에 미친 영향을 알려 주세요."
+            else:
+                prompt = "\n검토 자료 · 프로젝트와 안건을 적은 역할별 Notion 페이지에 의견과 출처를 작성해 공유해 주세요."
         self.queue(db, request_id, meeting["channel"], meeting["thread"],
                        f"{role} 검토 요청 · {request_id}\n질문 · {task['question']}\n"
                    f"자료 · {task['sources']}\n제약 · {task['constraints']}\n기대 답변 · {task['expected']}"
-                   + self.material_prompt(meeting)
+                   + self.material_prompt(meeting) + prompt
                    + (f"\n선행 결론 · {' / '.join(prior)}" if prior else ""), ROLE_REQUEST, payload)
 
     def advance(self, db, project, meeting):
@@ -587,8 +601,54 @@ class Meetings:
         terminal = {"answered", "draft", "unknown", "rejected", "blocked", "held"}
         if len(meeting["requests"]) == len(meeting["tasks"]) and all(
                 request["state"] in terminal for request in meeting["requests"].values()):
-            meeting["stage"] = "review"
+            missing = [role for role, request in meeting["requests"].items() if request["state"] != "answered"]
+            if meeting.get("paper_workflow") and missing:
+                self.queue(db, meeting["id"] + f"-waiting-{meeting['round']}-{meeting.get('paper_phase','papers')}",
+                           meeting["channel"], meeting["thread"],
+                           "검토 자료 확인 대기 · " + ", ".join(missing)
+                           + "\n현재까지 받은 내용으로 정리하려면 이 스레드에서 회의 종합을 요청해 주세요.")
+            elif (meeting.get("paper_workflow") and not meeting.get("paper_phase") and len(meeting["tasks"]) > 1):
+                meeting["paper_phase"] = "peers"
+                for role, task in meeting["tasks"].items():
+                    self.queue_role(db, project, meeting, role, task)
+            else:
+                meeting["stage"] = "review"
         self.save(db, meeting)
+
+    def role_paper(self, meeting, role, payload, sent_ts):
+        if self.documents is None or type(payload.get("paper_workflow")) is not int or payload["paper_workflow"] != 1:
+            return None
+        url = payload.get("paper_url")
+        if not notion_url(url) or "#" in url:
+            return None
+        peers = meeting.get("paper_phase") == "peers"
+        original = meeting["paper_results"].get(role, {})
+        expected_ts = original.get("request_ts") if peers else sent_ts
+        evidence = {"paper_url": url, "request_ts": expected_ts}
+        if peers:
+            compared = payload.get("peer_roles")
+            others = set(meeting["paper_results"]) - {role}
+            if (payload.get("paper_phase") != "peers" or url != original.get("paper_url")
+                    or not isinstance(compared, list) or any(not isinstance(name, str) for name in compared)
+                    or len(compared) != len(others) or set(compared) != others):
+                return None
+            review_url = payload.get("peer_review_url")
+            if not notion_url(review_url):
+                return None
+            receipt = self.documents.receipt(self.documents.identifier(
+                self.scope["team_id"], meeting["channel"], meeting["thread"], sent_ts, role))
+            if not receipt or receipt["state"] != "saved" or receipt["url"] != review_url:
+                return None
+            evidence["peer_review_url"] = review_url
+        elif payload.get("paper_phase") not in (None, "papers"):
+            return None
+        elif any(name != role and item["paper_url"] == url for name, item in meeting["paper_results"].items()):
+            return None
+        papers = self.documents.saved_papers(self.scope["team_id"], meeting["channel"], meeting["thread"])
+        if not any(p["role"] == role and p["url"] == url and p["ts"] == expected_ts
+                   and p["project"] == meeting["project_name"] and p["topic"] == meeting["title"] for p in papers):
+            return None
+        return evidence
 
     def bot_reply(self, db, project, meeting, event):
         kind, payload = metadata(event)
@@ -619,8 +679,21 @@ class Meetings:
                                f"{source['version']} 본문에서 직접 확인한 문장을 포함해 주세요.")
                     return
                 result.update(pre_read_version=source["version"], pre_read_quote=quote.strip())
+            result["link"] = permalink(meeting["channel"], event["ts"])
+            if meeting.get("paper_workflow"):
+                paper = self.role_paper(meeting, role, payload, sent["slack_ts"])
+                if paper is None:
+                    self.queue(db, request["id"] + "-paper", meeting["channel"], meeting["thread"],
+                               f"{role}의 Notion 검토 문서와 이번 요청의 저장 결과를 확인하고 있습니다.")
+                    return
+                result.update(paper)
+                if meeting.get("paper_phase") == "peers":
+                    result["peer_roles"] = payload["peer_roles"]
+                    meeting["peer_results"][role] = result.copy()
+                else:
+                    meeting["paper_results"][role] = result.copy()
             request["state"] = "answered"
-            meeting["results"][role] = {**result, "link": permalink(meeting["channel"], event["ts"])}
+            meeting["results"][role] = result
             self.advance(db, project, meeting)
         elif kind == RECORD_REPLY and role == "Records_Coordinator":
             record = meeting.get("record")
@@ -668,7 +741,12 @@ class Meetings:
         if stage == "revised_material":
             if self.check_material(meeting):
                 with self.state.db() as db:
-                    self.question(db, meeting, {})
+                    if meeting.get("paper_workflow"):
+                        meeting.update(stage="roles", requests={}, results={}, paper_results={}, peer_results={}, followup=False)
+                        meeting.pop("paper_phase", None)
+                        self.advance(db, project, meeting)
+                    else:
+                        self.question(db, meeting, {})
             return True
         if stage == "review":
             if not self.check_material(meeting):
@@ -743,6 +821,12 @@ class Meetings:
         lines = [f"회의 종합 · {meeting['title']}"]
         if source := meeting.get("pre_read"):
             lines.append(f"확인한 사전 자료 · {source['version']} · {source['url']}")
+        if meeting.get("paper_workflow"):
+            for role, item in meeting["paper_results"].items():
+                lines.append(title_link(f"{role} 검토 자료", item["paper_url"]))
+            if len(meeting["tasks"]) > 1:
+                complete = [r for r in meeting["tasks"] if r in meeting["peer_results"]]
+                lines.append("상호 검토를 확인한 역할 · " + (", ".join(complete) or "아직 없음"))
         if review.get("summary"):
             lines.append(review["summary"])
         if review.get("disagreements"):
