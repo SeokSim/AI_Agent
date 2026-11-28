@@ -22,7 +22,7 @@ def object_schema(properties):
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 
-SCHEMA = object_schema({"cases": {"type": "array", "items": object_schema(
+SCHEMA = object_schema({"project_reply": {"type": "string"}, "cases": {"type": "array", "items": object_schema(
     {key: {"type": "string"} for key in CASE_FIELDS})}})
 MAX_HISTORY = 42000
 HISTORY_MATERIAL_LIMIT = 1800
@@ -48,7 +48,7 @@ def split_message(text, limit=3500):
 
 
 def render(answer):
-    rendered = []
+    rendered = [answer["project_reply"].strip()] if answer.get("project_reply", "").strip() else []
     for case in answer["cases"]:
         title = " · ".join(case[key].strip() for key in ("company", "role", "reference") if case[key].strip())
         sections = [f"{num}. {label}\n{case[key].strip()}" for num, (key, label) in enumerate(HEADINGS.items(), 1)]
@@ -57,7 +57,9 @@ def render(answer):
 
 
 def valid_answer(answer):
-    return (isinstance(answer, dict) and isinstance(answer.get("cases"), list) and bool(answer["cases"])
+    return (isinstance(answer, dict) and isinstance(answer.get("cases"), list)
+            and isinstance(answer.get("project_reply", ""), str)
+            and bool(answer["cases"] or answer.get("project_reply", "").strip())
             and all(isinstance(case, dict) and set(case) == set(CASE_FIELDS)
                     and all(isinstance(value, str) for value in case.values())
                     and all(case[key].strip() for key in HEADINGS) for case in answer["cases"]))
@@ -182,7 +184,10 @@ class CodexAnalyst:
                   "이 호출은 파일·Slack·Project_Manager 쓰기 작업을 실행하지 않습니다. 원본 확인·정정이 필요하면 "
                   "해당 프로젝트와 확인 사실을 좁혀 AI_Agent Codex 채팅의 project_manager에 전달할 요청 문구를 제시하세요.\n\n"
                   + instructions + "\n\n"
-                  "지금 받은 지원 건만 응답 cases에 넣으세요. 동일 직무를 이어갈 때 기존 회사·직무·공고 식별값을 유지하세요. "
+                  "일반 프로젝트의 요구사항·대안 비교는 project_reply에 실제 추천과 근거, 선택이 바뀌는 조건을 쓰세요. "
+                  "이 경우 cases는 빈 배열이며 회사·직무나 별도 인계문은 필요하지 않습니다. "
+                  "채용 제안·공고를 분석하는 건만 cases에 넣고 일반 분석이 없으면 project_reply는 빈 문자열입니다. "
+                  "다음 네 필드 요건은 cases 항목에만 적용합니다. 동일 직무를 이어갈 때 기존 회사·직무·공고 식별값을 유지하세요. "
                   "새 자료의 영향은 summary에 표시하세요. 네 출력 필드 summary, requirements, application, coach에는 제목 없이 본문을 넣으세요. "
                   "requirements에는 표 기호 없이 요건별 근거·위치를 적으세요. 두 인계문에는 회사와 직무를 다시 명시하세요. "
                   "정보가 적어도 네 필드를 반드시 채우고 판단에 필요한 질문만 하세요. 모호한 대상은 확인해 주세요. "
@@ -214,5 +219,5 @@ class CodexAnalyst:
             except (ValueError, KeyError):
                 continue
         if result.returncode or answer is None:
-            raise AnalysisError(f"Codex에서 네 항목 분석 응답을 받지 못했습니다 (종료 코드 {result.returncode}).")
+            raise AnalysisError(f"Codex에서 분석 결과를 받지 못했습니다 (종료 코드 {result.returncode}).")
         return answer
