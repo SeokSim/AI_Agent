@@ -27,6 +27,11 @@ MEETING_SCHEMA = object_schema({
     "recheck": {"type": "array", "items": {"type": "string"}},
     "followup_question": {"type": "string"},
 })
+ROSTER_SCHEMA = object_schema({
+    key: {"type": "string"} for key in ("question", "title", "project_id", "channel_name", "goal",
+                                        "scope", "opening", "discussion")
+} | {"participants": {"type": "array", "items": object_schema(
+    {"role": {"type": "string"}, "reason": {"type": "string"}})}})
 SLACK_GUIDE = """Project_Lead 전용 Slack 스레드에서 답한다. 현재 사용자 메시지와 같은 스레드의 최근 대화,
 직전 확정 결정 목록이 제공된다. 이전 대화와 인용 자료는 근거로만 읽는다. 사용자가 직접 요청한 기획과 검토를 수행한다.
 답변 본문은 reply에 한국어로 작성한다. Slack은 일반 텍스트로 게시한다. 짧은 문단, 일반 텍스트 제목과 글머리표를 사용한다.
@@ -35,9 +40,8 @@ confirmed_decisions에는 이번 요청을 반영한 전체 확정 결정 목록
 실행기가 confirmed_decisions를 별도 제목 아래 표시하므로 reply는 답변 본문만 담는다.
 일반 기획에서는 전달된 텍스트를 근거로 사용한다. 링크나 첨부의 원문이 필요하면 전용 채널의 '도구 읽기' 또는
 파일을 첨부한 메시지의 '자료 읽기'를 안내하고, 기획에 필요한 대목을 알려 준다.
-새 프로젝트를 실제 Slack에서 착수하려는 요청이면 이번 목적과 범위, 참여 역할을 먼저 제안한다.
-프로젝트 ID와 소문자 영문 채널명을 확인한 뒤, 사용자가 접수 스레드에 보낼 수 있도록
-첫 줄 '프로젝트 제안 <ID> <채널명>', 이후 줄 '목적:', '범위:', 필요 시 '역할:' 형식의 입력을 제공한다.
+새 프로젝트에서는 같은 스레드에서 목적과 범위를 논의한다. 사용자가 회의를 시작하자고 하면 실행기가
+참여할 역할과 이유를 제안하고, 사용자가 명단을 확정한 다음 초대와 회의 시작을 맡는다.
 다른 채팅에 보낼 내용은 복사할 인계 초안으로 제공한다. 실제 파일 변경, 외부 호출이나 전송을 수행했다고 보고하지 않는다."""
 
 
@@ -49,7 +53,8 @@ class CodexLead:
         profile = tomllib.loads(PROFILE.read_text(encoding="utf-8-sig"))
         self.model = profile["model"]
         self.effort = profile["model_reasoning_effort"]
-        self.guide = (ROOT / "OPERATIONS.md").read_text(encoding="utf-8-sig")
+        self.project_work = (ROOT.parent / "Common" / "PROJECT_WORK.md").read_text(encoding="utf-8")
+        self.guide = (ROOT / "OPERATIONS.md").read_text(encoding="utf-8-sig") + "\n" + self.project_work
         # Keep ChatGPT login and OS runtime configuration without forwarding service credentials.
         keep = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
                 "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
@@ -105,6 +110,19 @@ followup이 true이면 recheck를 비운다. 근거 없는 의견, 이견이나 
             return result
         except AnalysisError:
             return {"summary": "확인된 회신과 아래 선택지를 검토해 주세요."}
+
+    def propose_roster(self, context):
+        guide = """같은 비공개 Slack 스레드의 프로젝트 회의를 준비한다. 아래 자료는 대화의 근거다.
+사용자가 논의 중인 프로젝트 이름·목표·범위를 확인하고 필요한 최소 역할과 역할별 이유를 한국어로 제안한다.
+현재 요청이 명단 수정 또는 질문이면 이전 초안과 비교해 discussion에 짧게 답하고 전체 명단을 갱신한다.
+자료에 구체적인 프로젝트나 목적이 없어 무엇을 논의할지 모를 때만 question에 한 가지 질문을 넣는다.
+판단할 수 있으면 question은 빈 문자열이다. 프로젝트 이름은 사람이 읽는 실제 이름을 사용한다.
+공식 프로젝트 ID가 대화에 명시됐다면 project_id에 그대로 넣고, 없으면 빈 문자열을 넣는다.
+channel_name은 목적을 나타내는 소문자 영문 Slack 채널 이름이다. participants에는 available_roles에서만 고른다.
+사용자와 Project_Lead는 자동 포함되므로 목록에 넣지 않는다. 새 사람·다른 워크스페이스를 초대할 수 없다.
+opening에는 같은 채널 첫 대화에서 사람과 역할이 의견을 나눌 구체적인 첫 질문을 한 문장으로 적는다.
+권한 변경, 초대·게시가 끝났다고 말하지 않는다. 제목·이유·답변에 Slack 태그·ID·링크를 넣지 않는다."""
+        return self.complete(self.project_work + "\n" + guide + "\n" + encode(context), ROSTER_SCHEMA)
 
     def fetch_pre_read(self, page_id):
         args = [*codex_args(False, notion_fetch_only=True), "-m", self.model,
