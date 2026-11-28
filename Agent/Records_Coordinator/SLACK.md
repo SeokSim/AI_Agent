@@ -1,0 +1,47 @@
+# Slack 앱과 Windows 연결
+
+## 앱 등록과 앱 수준 토큰 인계
+
+1. 대상 워크스페이스의 [Slack 앱 목록](https://api.slack.com/apps)에서 **Records_Coordinator** 앱을 찾습니다. 기존 앱을 찾으면 그 설치와 앱 ID를 확인합니다. 새 앱이면 [공용 Slack 등록기](../Common/slack_bootstrap.py)가 이 역할의 [매니페스트](slack-manifest.json)를 사용합니다.
+2. [공식 Windows CLI](https://docs.slack.dev/tools/slack-cli/guides/installing-the-slack-cli-for-windows/)의 실행 경로를 확인합니다. 필요한 경우 같은 Windows 계정의 PowerShell에서 `slack login`으로 대상 워크스페이스를 승인합니다. `slack.exe`와 `slackcli.exe` 어느 이름이든 실제 CLI 경로를 지정할 수 있습니다.
+3. 아래 명령의 가상 ID를 로컬 설정의 값으로 바꿉니다. `--token-file`은 역할 폴더 기준입니다. `--new-app`은 같은 앱이 없음을 확인한 첫 등록에 사용합니다.
+
+```powershell
+.\Agent\Records_Coordinator\.venv\Scripts\python.exe .\Agent\Common\slack_bootstrap.py .\Agent\Records_Coordinator --team-id TEXAMPLE --channel-id CEXAMPLE --channel-name agent-records --user-id UEXAMPLE --token-file .runtime/tokens.dpapi.json --bot-key RECORDS_SLACK_BOT_TOKEN --app-key RECORDS_SLACK_APP_TOKEN --slack-cli 'C:\path\to\slack.exe' --new-app
+```
+
+4. `saved` 또는 `existing_credentials`가 준비 완료입니다. `cli_unavailable`이면 같은 PowerShell에서 CLI 버전 출력과 경로를, `login_required`이면 대상 워크스페이스 로그인을 확인합니다. `approval_required`나 `approval_pending`이면 Slack 설치 요청 또는 관리자 승인을 마칩니다. 비공개 채널에 전용 봇과 테스트 발신 봇을 초대한 뒤 같은 인수로 재실행합니다.
+5. 공용 등록 경로에서 기존 앱의 토큰을 수동으로 복구해야 할 경우 해당 앱의 **OAuth & Permissions**에서 Bot User OAuth Token을, **Basic Information → App-Level Tokens**에서 `connections:write`가 있는 앱 수준 토큰을 확인합니다. 두 값은 같은 Windows 계정의 `manage.ps1 -Action Secrets`에서 숨김 입력합니다. 자동 인계가 완료됐으면 Slack 입력은 Enter로 유지합니다.
+
+CLI가 실행되지 않아 앱 목록에서 매니페스트를 붙여넣어 앱을 만든 경우, 그 앱의 **Install App → Install to Workspace**에서 설치하거나 승인 요청을 보냅니다. 승인이 끝나면 5단계의 숨김 입력과 지정 채널 초대로 이어갑니다.
+
+앱은 지정 비공개 채널에서 작업합니다. [공용 Slack 권한](../Common/WORKSPACE_TOOLS.md#권한과-처리-상태)과 봇 확인용 `users:read`를 사용합니다. 앱 설치 후 등록된 발신 봇과 사용자·전용 봇을 같은 채널의 구성원으로 확인합니다. 앱 수준 토큰은 Socket Mode 연결에 씁니다.
+
+## 공용 도구만 먼저 실행하는 경우
+
+전용 Slack 자격 증명과 지정 채널의 멤버십이 확인되면, 비공개 채널에서 공용 읽기와 문서 도구부터 실행할 수 있습니다.
+
+`settings.toml`은 설정 예시에 맞추고, 연결 범위를 승인한 뒤 시작할 때는 `[records] approved = true`를 설정합니다. 공용 도구 모드에서는 지정 사용자와 설정된 발신 봇의 채널 멤버십, Slack 연결, Codex 로그인을 확인합니다. 문서 도구는 그 Windows 계정의 Codex 연결을 사용하며 공식 기록용 Git·Sheets·Notion 연결 검사는 공식 기록 모드에서 수행합니다.
+
+```powershell
+.\Agent\Records_Coordinator\manage.ps1 -Action Check -WorkspaceOnly
+.\Agent\Records_Coordinator\manage.ps1 -Action Start -WorkspaceOnly
+```
+
+`Status`에 `workspace tools`가 표시됩니다. 공식 회의록과 변경 이력은 아래 서비스가 준비된 뒤 `-WorkspaceOnly`를 생략한 `Check`와 `Start`로 실행합니다.
+
+## 공식 기록이 처리되는 채널
+
+- 수동 회의록은 `[slack].channel_id`로 지정한 비공개 채널에서 처리합니다. 지정 사용자가 `회의록 <안건>`으로 먼저 연 스레드에서 등록된 Project_Lead의 `records_meeting_question_v1` 질문과 사용자 답변을 대조합니다.
+- 새 코드 변경 전용 채널을 연결할 때는 `[change_history]`에 비공개 채널 이름과 ID, `[change_history.senders.<봇 ID>]`에 기록 담당 외 각 발신 역할의 검증된 앱 ID와 허용 경로를 적습니다. 작업자는 지정 사용자·기록 봇·등록된 발신 봇의 멤버십을 대조합니다. Agent_Builder가 원본과 검증 결과를 확인한 기록 담당 변경은 Agent_Builder 봇으로 발신합니다. 기존 완료 건은 원래 스레드에서 조회할 수 있습니다. 미완료 건의 승인과 재시도는 저장된 범위와 현재 범위가 일치할 때 이어집니다. 전용 채널 설정이 없는 환경은 기존 코드 변경 경로도 사용합니다. [설정 예시](settings.example.toml)
+- 원격 Git과 Sheets 행 재조회가 끝나면 원래 통지에 ✅ 반응을 추가합니다. Slack의 `reactions:write` 권한은 Records_Coordinator 앱의 봇 토큰에 필요합니다. 반응 권한을 승인하기 전에는 같은 스레드의 `✅ 기록 완료` 답글로 완료 상태를 확인할 수 있습니다. [Slack 반응 추가](https://docs.slack.dev/reference/methods/reactions.add/)
+- 같은 작업공간에서 정식 모드로 실행할 때 `[lead_approval]`에 Project_Lead의 승인 채널과 앱·봇·봇 사용자 ID를 설정합니다. 지정 사용자의 착수 승인에 `Records_Coordinator`가 포함되고 Project_Lead가 비공개 채널의 실제 봇 멤버십을 확인하면, 기록 작업자가 로컬 승인 상태를 읽어 새 프로젝트에 자동으로 연결합니다. 프로젝트마다 설정을 편집하거나 작업자를 재시작할 필요가 없습니다. 기존 채널에 기록 봇을 추가할 때는 같은 채널과 기존 역할을 명시해 새 참여 범위를 승인합니다. [설정 예시](settings.example.toml) · [Project_Lead 운영 안내](../Project_Lead/SLACK.md#참여-에이전트와-기록-담당-연동)
+- `[lead_approval]`이 없는 환경에서는 승인된 비공개 채널을 `[lead_projects.<프로젝트 ID>]`에 명시합니다. 두 설정을 함께 쓰는 프로젝트는 채널 ID와 Project_Lead 신원이 일치해야 합니다. 자동 연결은 저장 전에 채널의 비공개 상태, 지정 사용자와 봇, 승인 범위 밖 멤버 유입 여부를 Slack에서 다시 확인합니다.
+- 정식 모드에서 `lead_meeting_record_request_v1`과 일치하는 Project_Lead 인계의 Slack 원문을 조회합니다. 같은 스레드의 결정 질문, 지정 사용자의 명시적 답변과 인계한 확정 내용이 일치해야 저장합니다. 스레드별 Notion 페이지 한 곳에 최신 결정과 버전 이력을 두고, Sheets `변경 이력`에 결정 버전별 행 하나를 기록합니다. 두 결과를 다시 읽어 확인하면 `lead_meeting_record_reply_v1`으로 Notion 주소와 행 번호를 직접 회신합니다.
+
+## Sheets·Notion·Git
+
+- Sheets API를 사용하는 전용 서비스 계정을 준비하고 변경 이력 스프레드시트 한 파일에만 편집자로 추가합니다. 그 계정의 JSON 키는 AI_Agent 외부의 접근 제한된 폴더에 둡니다. `Secrets`에는 파일 경로를 숨김 입력합니다. [Google 서비스 계정 안내](https://cloud.google.com/iam/docs/service-account-overview)
+- [Notion 연결 관리](https://www.notion.so/my-integrations)에서 내부 연결을 만들고 콘텐츠 읽기·삽입·업데이트 권한을 줍니다. 지정된 회의록 상위 페이지의 **더보기 → 연결**에 그 연결을 추가합니다. 토큰은 같은 `Secrets` 절차에서 숨김 입력합니다. [Notion 연결 권한](https://developers.notion.com/reference/capabilities)
+- Windows 작업자 계정의 Git Credential Manager에서 비공개 `SeokSim/AI_Agent` 읽기·지정 검토 브랜치 쓰기 권한을 확인합니다. 작업자는 승인된 HTTPS 원격에 비대화식으로 접속합니다. GitHub 연결에서 선택한 계정과 Windows의 Git 인증은 따로 확인합니다.
+- `settings.toml`에 확인한 연결 ID와 허용 경로를 채우고 운영 범위를 승인한 후 `[records] approved = true`로 둡니다. `Check`를 통해 Slack 앱/워크스페이스/채널/멤버십/Socket Mode, Git 원격 조회, Sheets 제목 읽기, Notion 상위 페이지와 목록 읽기, Codex 로그인 상태를 확인합니다. 실제 쓰기 권한은 운영 시험의 각 저장 결과로 확인합니다.

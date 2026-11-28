@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import subprocess
@@ -5,15 +6,17 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import desktop_mcp
 from evidence import SUMMARY, project_dir
-from main import load_google_path
+from main import application, desktop_turn, load_google_path
 from manager import Manager
 from sheets import Sheets, TABS
+from slack_archive import ArchiveError, FileRedirect, process_archive
 from slack_runtime import ThreadReply, accept, answer_status_query
 from storage import Store
 
@@ -173,6 +176,71 @@ class WorkflowTests(unittest.TestCase):
         self.event("1.3", "이 방향으로 확정", "1.1")
         return self.root / "Project" / "테스트 프로젝트" / SUMMARY
 
+    def test_running_model_and_mcp_info_follow_updated_operations(self):
+        operations = self.root / "OPERATIONS.md"
+        operations.write_text("초기 역할 지침", encoding="utf-8")
+        settings = {"google": {"spreadsheet_id": ""}, "codex": {}}
+        with (
+            patch("main.HERE", self.root), patch("main.RUNTIME", self.root),
+            patch("main.read_settings", return_value=settings), patch("main.load_google_path"),
+            patch("main.LOG"), patch("main.RotatingFileHandler"),
+        ):
+            _, manager = application()
+        codex = manager.model
+        codex.binary = "fake-codex"
+        response = json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+                              "text": json.dumps(result("reply"))}})
+        with patch("codex_model.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=response)) as run:
+            with patch.object(desktop_mcp, "HERE", self.root):
+                codex.ask("route", {})
+                self.assertIn(desktop_mcp.project_manager_info()["instructions"], run.call_args.kwargs["input"])
+                current = "새 운영지침 · 사용자 확정 뒤 반영"
+                operations.write_text(current + "\n\n## 기능별 검증 기록\n\n검증 기록 예시", encoding="utf-8")
+                codex.ask("work", {}, "existing-test-thread")
+                prompt = run.call_args.kwargs["input"]
+                self.assertIn(current, desktop_mcp.project_manager_info()["instructions"])
+                self.assertIn(current, prompt)
+                self.assertNotIn("초기 역할 지침", prompt)
+                self.assertNotIn("검증 기록 예시", prompt)
+
+    def test_mcp_status_lists_unregistered_local_folders_before_db_exists(self):
+        self.folder("신규 로컬 자료")
+        self.folder("이미 등록된 자료")
+        empty_runtime = self.root / "no-runtime"
+        recorded = {"id": "PM-EXAMPLE", "name": "시트에 등록된 자료", "folder": "Project\\이미 등록된 자료"}
+        with (
+            patch.multiple(desktop_mcp, ROOT=self.root, RUNTIME=empty_runtime),
+            patch.object(desktop_mcp, "read_settings", return_value={"google": {"spreadsheet_id": "example"}}),
+            patch.object(desktop_mcp, "load_google_path"), patch.object(desktop_mcp, "Sheets") as sheets,
+        ):
+            sheets.return_value.index.return_value = [recorded]
+            status = desktop_mcp.project_manager_status()
+            self.assertEqual({(row["name"], row["id"]) for row in status["projects"]},
+                             {("신규 로컬 자료", "미등록"), ("시트에 등록된 자료", "PM-EXAMPLE")})
+        self.assertFalse(empty_runtime.exists())
+
+    def test_desktop_and_slack_only_save_their_own_confirmed_drafts(self):
+        summary = self.seed()
+        before = summary.read_bytes()
+        with patch.object(desktop_mcp, "manager", self.manager), patch("main.RUNTIME", self.root):
+            desktop = desktop_mcp.project_manager_request("테스트 프로젝트 기간=데스크톱 초안")
+            self.assertIn("저장 제안", desktop["reply"])
+            self.assertIn("저장 제안", self.event("2.1", "테스트 프로젝트 산출물=Slack 초안")[1])
+            self.assertIn("기다리는 초안이 없습니다", self.event("3.1", "이 방향으로 확정")[1])
+            self.assertIn("기다리는 초안이 없습니다", desktop_turn(self.manager, "이 방향으로 확정")[0])
+            self.assertEqual(summary.read_bytes(), before)
+            self.assertEqual(self.sheets.batches, 1)
+            self.assertIn("목록과 이력에 반영", self.event("2.2", "이 방향으로 확정", "2.1")[1])
+            updated = summary.read_text(encoding="utf-8")
+            self.assertIn("Slack 초안", updated)
+            self.assertNotIn("데스크톱 초안", updated)
+            self.assertIn("목록과 이력에 반영", desktop_mcp.project_manager_request(
+                "이 방향으로 확정", desktop["session_id"])["reply"])
+        updated = summary.read_text(encoding="utf-8")
+        self.assertIn("Slack 초안", updated)
+        self.assertIn("데스크톱 초안", updated)
+        self.assertEqual(self.sheets.batches, 3)
+
     def test_configured_slack_app_id_restricts_events(self):
         settings = {**SETTINGS, "app_id": "A01"}
         event = {"type": "message", "channel": "C01", "user": "U01", "ts": "1.1", "text": "테스트"}
@@ -180,6 +248,99 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(accept(self.store, settings, {**envelope, "api_app_id": "A02"}, "BOT"))
         self.assertFalse(accept(self.store, settings, envelope, "BOT"))
         self.assertTrue(accept(self.store, settings, {**envelope, "api_app_id": "A01"}, "BOT"))
+
+    def test_slack_archive_resolves_project_after_restart_and_preserves_original(self):
+        folder = self.folder("보관 대상")
+        original = b"project evidence"
+        attachment = {"type": "message", "subtype": "file_share", "channel": "C01", "user": "U01",
+                      "ts": "1.1", "text": "자료 보관", "files": [{"id": "F01"}]}
+
+        def receive(event):
+            envelope = {"type": "event_callback", "team_id": "T01", "event": event}
+            return accept(self.store, SETTINGS, envelope, "BOT")
+
+        self.assertFalse(receive({**attachment, "user": "U02"}))
+        self.assertFalse(receive({**attachment, "channel": "C02"}))
+        self.assertFalse(receive({**attachment, "text": "그냥 공유합니다"}))
+        self.assertTrue(receive(attachment))
+        self.assertFalse(receive(attachment))
+        client = Mock(token="xoxb-test")
+        client.files_info.return_value = {"file": {"id": "F01", "user": "U01", "mode": "snippet",
+                                                   "name": "자료.md", "size": len(original),
+                                                   "url_private": "https://files.slack.com/files-pri/T01-F01/file"}}
+        result = process_archive(self.manager, client, SETTINGS, self.store.waiting(), "", lambda _: None)
+        self.assertIn("프로젝트를 하나로 확인할 수 없습니다", result)
+        client.files_info.assert_not_called()
+        self.assertFalse((folder / "Slack_원본").exists())
+
+        self.restart()
+        self.assertTrue(receive({**attachment, "subtype": None, "ts": "1.2", "thread_ts": "1.1", "files": [],
+                                 "text": "자료 보관 보관 대상"}))
+        request = self.store.event("slack:T01:C01:1.2")
+        response = io.BytesIO(original)
+        response.status = 200
+        with patch("slack_archive.build_opener") as opener:
+            opener.return_value.open.return_value = response
+            result = process_archive(self.manager, client, SETTINGS, request, "보관 대상", lambda _: None)
+            self.assertEqual(opener.return_value.open.call_args.args[0].get_header("Authorization"),
+                             "Bearer xoxb-test")
+        self.assertIn("보관 1건", result)
+        saved = folder / "Slack_원본" / "F01" / "자료.md"
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertFalse((folder / SUMMARY).exists())
+        self.assertEqual(self.sheets.batches, 0)
+        self.assertEqual(self.model.calls, [])
+
+        self.restart()
+        self.assertTrue(receive({**attachment, "ts": "2.1", "text": "자료 보관 보관 대상"}))
+        duplicate = self.store.event("slack:T01:C01:2.1")
+        result = process_archive(self.manager, client, SETTINGS, duplicate, "보관 대상", lambda _: None)
+        self.assertIn("이미 보관", result)
+        self.assertEqual(client.files_info.call_count, 1)
+        self.assertEqual(saved.read_bytes(), original)
+
+    def test_slack_archive_partial_failure_stays_with_original_project(self):
+        self.folder("다른 프로젝트")
+        folder = self.folder("대상 프로젝트")
+        client = Mock()
+        files = [{"id": "F01"}, {"id": "F02"}]
+
+        def handle(ts, target, attachments=(), thread=None):
+            event = {"type": "message", "channel": "C01", "user": "U01", "ts": ts, "files": list(attachments),
+                     "text": f"자료 보관 {target}", "thread_ts": thread}
+            self.assertTrue(accept(self.store, SETTINGS, {"type": "event_callback", "team_id": "T01", "event": event}, "BOT"))
+            return process_archive(self.manager, client, SETTINGS, self.store.event(f"slack:T01:C01:{ts}"),
+                                   target, lambda _: None)
+
+        with patch("slack_archive.archive_file", side_effect=[
+            (folder / "첫 파일.md", "보관 완료"), OSError("unavailable")
+        ]):
+            self.assertIn("보관 1건 · 대기 1건", handle("1.1", "대상 프로젝트", files))
+        self.restart()
+        with patch("slack_archive.archive_file", return_value=(folder / "두 번째 파일.md", "보관 완료")) as save:
+            self.assertIn("연결된 프로젝트에만", handle("1.2", "다른 프로젝트", thread="1.1"))
+            save.assert_not_called()
+            self.assertIn("보관 1건 · 대기 0건", handle("1.3", "", thread="1.1"))
+            save.assert_called_once_with(client, "U01", folder, "F02")
+
+    def test_slack_archive_rejects_incomplete_download_and_foreign_redirect(self):
+        folder = self.folder("파일 검증")
+        client = Mock(token="xoxb-test")
+        client.files_info.return_value = {"file": {"id": "F01", "user": "U01", "mode": "hosted",
+                                                   "name": "자료.txt", "size": 5,
+                                                   "url_private": "https://files.slack.com/files-pri/T01-F01/file"}}
+        event = {"type": "message", "channel": "C01", "user": "U01", "ts": "1.1",
+                 "files": [{"id": "F01"}], "text": "자료 보관 파일 검증"}
+        self.assertTrue(accept(self.store, SETTINGS, {"type": "event_callback", "team_id": "T01", "event": event}, "BOT"))
+        response = io.BytesIO(b"123")
+        response.status = 200
+        with patch("slack_archive.build_opener") as opener:
+            opener.return_value.open.return_value = response
+            result = process_archive(self.manager, client, SETTINGS, self.store.waiting(), "파일 검증", lambda _: None)
+        self.assertIn("대기 1건", result)
+        self.assertEqual(list((folder / "Slack_원본" / "F01").iterdir()), [])
+        with self.assertRaises(ArchiveError):
+            FileRedirect().redirect_request(None, None, 302, "", {}, "https://example.org/file")
 
     def test_google_credential_precedence_and_adc_fallback(self):
         env_key = "GOOGLE_APPLICATION_CREDENTIALS"

@@ -3,8 +3,11 @@ import os
 import threading
 import time
 
+from Agent.Common.slack_reply import slack_reply
+
 from codex_model import ModelError
 from manager import compact
+from slack_archive import file_id_valid, process_archive, target_text
 from storage import describe_request_status, file_lock
 
 
@@ -24,10 +27,10 @@ class ThreadReply:
 
     def post(self, text):
         return self.client.chat_postMessage(channel=self.event["channel"], thread_ts=self.event["thread_ts"],
-                                            text=text, mrkdwn=False, unfurl_links=False, unfurl_media=False)
+                                            unfurl_links=False, unfurl_media=False, **slack_reply(text))
 
     def update(self, text):
-        return self.client.chat_update(channel=self.event["channel"], ts=self.ts, text=text, mrkdwn=False)
+        return self.client.chat_update(channel=self.event["channel"], ts=self.ts, **slack_reply(text))
 
     def progress(self, text):
         if text == self.last:
@@ -94,17 +97,25 @@ def accept(store, settings, payload, bot_user):
     event = payload.get("event", {})
     if (payload.get("type") != "event_callback" or payload.get("team_id") != settings["team_id"]
             or (settings.get("app_id") and payload.get("api_app_id") != settings["app_id"])
-            or event.get("type") != "message" or event.get("subtype") or event.get("bot_id")
+            or event.get("type") != "message" or event.get("bot_id")
             or event.get("channel") != settings["channel_id"] or event.get("user") != settings["user_id"]
             or event.get("user") == bot_user):
         return False
     ts, thread, message = event.get("ts"), event.get("thread_ts"), event.get("text")
     if not ts or not isinstance(message, str) or not message.strip():
         return False
+    archive = target_text(message) is not None
+    subtype = event.get("subtype")
+    if subtype and (subtype != "file_share" or not archive):
+        return False
+    file_ids = []
+    if archive and isinstance(event.get("files"), list):
+        file_ids = list(dict.fromkeys(item["id"] for item in event["files"]
+                                      if isinstance(item, dict) and file_id_valid(item.get("id"))))
     channel = settings["channel_id"]
     prefix = f"slack:{settings['team_id']}:{channel}:"
     source = "slack-status" if compact(message) in STATUS_REQUESTS else "slack"
-    return store.enqueue(prefix + ts, prefix + (thread or ts), source, channel, thread or ts, message.strip())
+    return store.enqueue(prefix + ts, prefix + (thread or ts), source, channel, thread or ts, message.strip(), file_ids)
 
 
 def identity(settings):
@@ -144,6 +155,7 @@ def check(settings):
 
 
 def serve(manager, settings, runtime):
+    from Agent.Common.workspace_tools import WorkspaceTools
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
 
@@ -151,6 +163,7 @@ def serve(manager, settings, runtime):
     if unknown := store.recover_deliveries():
         LOG.warning("이전 종료 시 Slack 답글 발송 결과 확인 필요 (%s건)", unknown)
     client, bot_user, app_token = check(settings)
+    workspace = WorkspaceTools("Project_Manager", runtime, client, settings)
     socket = SocketModeClient(app_token=app_token, web_client=client)
     signal = threading.Event()
     status_signal = threading.Event()
@@ -160,7 +173,8 @@ def serve(manager, settings, runtime):
     def receive(connection, request):
         try:
             if request.type == "events_api":
-                accept(store, settings, request.payload, bot_user)
+                if not workspace.accept(request.payload):
+                    accept(store, settings, request.payload, bot_user)
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
             signal.set()
             status_signal.set()
@@ -185,12 +199,19 @@ def serve(manager, settings, runtime):
         due_sync = 0
         failed_key = None
         while not stopping.exists():
+            if workspace.process_next():
+                continue
             if event := store.waiting():
                 key = event["event_key"]
                 notice = ThreadReply(store, client, event)
                 try:
                     with file_lock(runtime / "work.lock"):
-                        reply = manager.process(store.event(key), notice.progress)
+                        request = store.event(key)
+                        target = target_text(request["message"])
+                        if target is not None:
+                            reply = process_archive(manager, client, settings, request, target, notice.progress)
+                        else:
+                            reply = manager.process(request, notice.progress)
                 except ModelError:
                     if failed_key != key:
                         failed_key = key

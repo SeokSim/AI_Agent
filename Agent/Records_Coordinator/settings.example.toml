@@ -1,0 +1,49 @@
+[slack]
+team_id = "TEXAMPLE"
+app_id = "AEXAMPLE"
+channel_id = "CEXAMPLE"
+channel_name = "agent-records"
+user_id = "UEXAMPLE"
+
+[records]
+approved = false
+review_branch = "codex/records-review"
+spreadsheet_id = "example_spreadsheet_id_replace"
+sheet_tab = "변경 이력"
+notion_parent_id = "00000000-0000-0000-0000-000000000000"
+
+[senders.BEXAMPLE]
+role = "Project_Lead"
+paths = ["Agent/Project_Lead/README.md"]
+
+# Optional private channel for new code changes. Keep the default Slack scope for manual minutes and older notices.
+# Register the approved publishing apps independently of the meeting-role configuration above.
+# Records_Coordinator joins the channel for recovery, recording and reactions.
+# [change_history]
+# channel_id = "CHISTORY"
+# channel_name = "code-history"
+#
+# [change_history.senders.BEXAMPLE]
+# role = "Project_Lead"
+# app_id = "ALEAD"
+# paths = ["Agent/Project_Lead/"]
+#
+# [change_history.senders.BBUILDER]
+# role = "Agent_Builder"
+# app_id = "ABUILDER"
+# paths = ["Agent/Agent_Builder/", "Agent/Records_Coordinator/"]
+
+# Follow the verified approvals of the Project_Lead worker in the same workspace.
+# Projects must explicitly approve Records_Coordinator and verify its Slack membership.
+# [lead_approval]
+# hub_channel_id = "CLEAD"
+# lead_app_id = "ALEAD"
+# lead_bot_id = "BEXAMPLE"
+# lead_user_id = "ULEAD"
+
+# Explicit bindings are available without the local approval source. If both are set, they must agree.
+# [lead_projects.PRJ-EXAMPLE]
+# channel_id = "CPROJECT"
+# lead_app_id = "ALEAD"
+# lead_bot_id = "BEXAMPLE"
+# lead_user_id = "ULEAD"

@@ -1,0 +1,68 @@
+"""Read verified project approvals from the local Project_Lead worker."""
+
+from contextlib import closing
+from dataclasses import dataclass
+import json
+import sqlite3
+
+from .contracts import IDENTIFIER, Review, fits
+
+
+ROLE = "Records_Coordinator"
+
+
+@dataclass(frozen=True)
+class ApprovedProject:
+    binding: dict
+    name: str | None = None
+    members: frozenset | None = None
+
+
+class LeadApprovals:
+    def __init__(self, scope, database):
+        self.scope = scope
+        self.database = database.resolve().as_uri() + "?mode=ro"
+        self.authority = scope.lead_approval
+
+    def check(self):
+        with closing(sqlite3.connect(self.database, uri=True, timeout=1)) as db:
+            tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"lead_projects", "lead_project_proposals"} <= tables:
+            raise Review("Project_Lead의 로컬 착수 승인 데이터베이스를 확인해 주세요.")
+
+    def find(self, project, recorder_bot, recorder_user):
+        if not fits(IDENTIFIER, project):
+            return None
+        cfg, slack = self.authority, self.scope.slack
+        owner = slack["user_id"]
+        with closing(sqlite3.connect(self.database, uri=True, timeout=1)) as db:
+            row = db.execute("""SELECT p.channel,p.name,p.body,a.body FROM lead_projects p
+                JOIN lead_project_proposals a ON a.approval=json_extract(p.body,'$.approval')
+                    AND a.hub_thread=json_extract(p.body,'$.hub_thread')
+                WHERE p.project=? AND p.team=? AND p.phase IN ('ready','partial') AND a.user_id=?""",
+                             (project, slack["team_id"], owner)).fetchone()
+        if not row:
+            return None
+        channel, name, serialized, proposal = row
+        record, approval = json.loads(serialized), json.loads(proposal)
+        hub = cfg["hub_channel_id"]
+        verified = record["verified"]
+        active = set(record["active_users"])
+        recipient = verified.get(ROLE, {})
+        if (not fits(r"[CG][A-Z0-9]+", channel) or channel in {hub, slack["channel_id"]}
+                or record["owner"] != owner or owner not in active or not active <= set(approval["users"])
+                or (approval["project"], approval["name"]) != (project, name)
+                or (approval["existing"] and approval["existing"] != channel)
+                or not fits(rf"https://app\.slack\.com/archives/{hub}/p[0-9]{{16}}", record.get("approval_url"))
+                or ROLE not in approval["roles"] or ROLE not in record["roles"]
+                or not set(verified) <= set(approval["roles"])
+                or (recipient.get("app_id"), recipient.get("bot_id"), recipient.get("bot_user_id"))
+                   != (slack["app_id"], recorder_bot, recorder_user)):
+            return None
+        binding = {"channel_id": channel, **{k: cfg[k] for k in ("lead_app_id", "lead_bot_id", "lead_user_id")}}
+        explicit = self.scope.lead_projects.get(project)
+        if explicit and explicit != binding:
+            return None
+        members = frozenset({cfg["lead_user_id"], *active,
+                             *(identity["bot_user_id"] for identity in verified.values())})
+        return ApprovedProject(binding, name, members)

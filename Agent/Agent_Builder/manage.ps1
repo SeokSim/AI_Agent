@@ -9,7 +9,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $runtime = Join-Path $PSScriptRoot '.runtime'
-$entry = Join-Path $PSScriptRoot 'builder.py'
+$entry = Join-Path $PSScriptRoot 'main.py'
+$legacyEntry = Join-Path $PSScriptRoot 'builder.py'
+$workerEntry = [regex]::Escape($entry) + '|' + [regex]::Escape($legacyEntry)
 $python = Join-Path $PSScriptRoot '.venv/Scripts/python.exe'
 $tokensFile = Join-Path $runtime 'slack-tokens.dpapi.json'
 $stopFile = Join-Path $runtime 'stop'
@@ -22,7 +24,7 @@ function Get-BuilderWorker {
     $number = [IO.File]::ReadAllText($pidFile).Trim()
     if ($number -notmatch '^\d+$') { return }
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$number"
-    if ($proc -and $proc.CommandLine -match [regex]::Escape($entry) -and $proc.CommandLine -match '\bserve\b') { return $proc }
+    if ($proc -and $proc.CommandLine -match $workerEntry -and $proc.CommandLine -match '\bserve\b') { return $proc }
 }
 
 function Save-BuilderSecrets {
@@ -59,7 +61,13 @@ function Invoke-WithBuilderTokens([scriptblock]$Work) {
         }
         & $Work
     } finally {
-        foreach ($name in $original.Keys) { [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process') }
+        foreach ($name in $original.Keys) {
+            if ($null -eq $original[$name]) {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
+            }
+        }
     }
 }
 
@@ -86,7 +94,7 @@ if ($Action -eq 'Install') {
         & python -m venv (Join-Path $PSScriptRoot '.venv')
         if ($LASTEXITCODE -ne 0) { throw 'Virtual environment setup failed.' }
     }
-    & $python -m pip install --disable-pip-version-check 'slack-sdk==3.48.0'
+    & $python -m pip install --disable-pip-version-check -r (Join-Path $PSScriptRoot 'requirements.txt')
     if ($LASTEXITCODE -ne 0) { throw 'Slack SDK installation failed.' }
     return
 }
