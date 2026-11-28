@@ -155,6 +155,7 @@ def check(settings):
 
 
 def serve(manager, settings, runtime):
+    from Agent.Common.mention_meeting import MentionMeeting
     from Agent.Common.workspace_tools import WorkspaceTools
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
@@ -164,6 +165,8 @@ def serve(manager, settings, runtime):
         LOG.warning("이전 종료 시 Slack 답글 발송 결과 확인 필요 (%s건)", unknown)
     client, bot_user, app_token = check(settings)
     workspace = WorkspaceTools("Project_Manager", runtime, client, settings)
+    mentions = MentionMeeting("Project_Manager", runtime, client, {**settings, "bot_user_id": bot_user},
+                              executable=manager.model.binary)
     socket = SocketModeClient(app_token=app_token, web_client=client)
     signal = threading.Event()
     status_signal = threading.Event()
@@ -173,7 +176,7 @@ def serve(manager, settings, runtime):
     def receive(connection, request):
         try:
             if request.type == "events_api":
-                if not workspace.accept(request.payload):
+                if not workspace.accept(request.payload) and not mentions.accept(request.payload):
                     accept(store, settings, request.payload, bot_user)
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
             signal.set()
@@ -199,7 +202,7 @@ def serve(manager, settings, runtime):
         due_sync = 0
         failed_key = None
         while not stopping.exists():
-            if workspace.process_next():
+            if workspace.process_next() or mentions.process_next():
                 continue
             if event := store.waiting():
                 key = event["event_key"]

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from Agent.Position_Analyst.evidence import collect
 from Agent.Project_Coach.codex_model import CodexCoach
-from Agent.Project_Coach.slack_runtime import Service, connect, identify
+from Agent.Project_Coach.slack_runtime import Service, connect, verified_scope
 from Agent.Project_Coach.storage import Store
 
 
@@ -108,12 +108,10 @@ class CoachSlackTest(unittest.TestCase):
         self.client.bots_info.return_value = {"bot": {"app_id": "AC1", "user_id": "UB1"}}
         self.client.conversations_info.return_value = {"channel": {"name": "project-coach", "is_private": True}}
         self.client.conversations_members.return_value = {"members": ["UB1", "UC1"]}
-        tokens = {"PROJECT_COACH_SLACK_BOT_TOKEN": "xoxb-test", "PROJECT_COACH_SLACK_APP_TOKEN": "xapp-test"}
-        with patch("slack_sdk.WebClient", return_value=self.client), patch.dict("os.environ", tokens):
-            with self.assertRaisesRegex(ValueError, "봇 사용자 ID"):
-                identify({**SCOPE, "bot_user_id": "UOTHER"})
-            self.client.bots_info.assert_not_called()
-            self.assertEqual(identify(SCOPE)[3], SCOPE)
+        with self.assertRaisesRegex(ValueError, "봇 사용자 ID"):
+            verified_scope(self.client, {**SCOPE, "bot_user_id": "UOTHER"})
+        self.client.bots_info.assert_not_called()
+        self.assertEqual(verified_scope(self.client, SCOPE), SCOPE)
 
     def test_thread_isolation_and_duplicate_message(self):
         first = event(1, "<@UB1> 첫 안건")
@@ -209,6 +207,37 @@ class CoachSlackTest(unittest.TestCase):
         self.assertFalse(self.service.receive(payload))
         self.assertTrue(self.service.process_next())
         self.assertEqual(self.coach.ask.call_count, 1)
+
+    def test_shared_socket_dispatches_room_mention_to_the_running_role(self):
+        payload = event(1, "<@UB1> 이 기준에 대해 어떻게 생각해?")
+        payload["event"].update(type="app_mention", channel="CMEETING")
+        envelope = SimpleNamespace(type="events_api", payload=payload, envelope_id="E-room")
+        socket = Mock(socket_mode_request_listeners=[])
+        hello, valid = threading.Event(), threading.Event()
+
+        def startup():
+            hello.set()
+            valid.set()
+            socket.socket_mode_request_listeners[0](socket, envelope)
+
+        def replied():
+            (self.runtime / "stop").touch()
+            return True
+
+        socket.connect.side_effect = startup
+        with (patch("Agent.Project_Coach.slack_runtime.socket_client", return_value=(socket, hello, valid)),
+              patch("Agent.Common.mention_meeting.MentionMeeting") as receiver,
+              patch.object(self.service, "receive") as ordinary):
+            receiver.return_value.accept.return_value = True
+            receiver.return_value.process_next.side_effect = replied
+            connect(self.service, "xapp-test", self.runtime, listening=True, role="Policy_Manager",
+                    executable="configured-codex")
+        receiver.assert_called_once_with("Policy_Manager", self.runtime, self.client, SCOPE,
+                                         executable="configured-codex")
+        receiver.return_value.accept.assert_called_once_with(payload)
+        receiver.return_value.process_next.assert_called_once()
+        ordinary.assert_not_called()
+        socket.send_socket_mode_response.assert_called_once()
 
     def test_outbox_recovery_blocks_only_uncertain_thread(self):
         self.service.receive(event(1, "첫 안건"))

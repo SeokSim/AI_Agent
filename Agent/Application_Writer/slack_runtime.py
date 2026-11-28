@@ -18,8 +18,6 @@ from .writer import Codex, ModelError, Writer
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / ".runtime"
-BOT_TOKEN = "APPLICATION_WRITER_SLACK_BOT_TOKEN"
-APP_TOKEN = "APPLICATION_WRITER_SLACK_APP_TOKEN"
 METADATA = "application_writer_reply"
 LOG = logging.getLogger("application_writer")
 TIMESTAMP = re.compile(r"^\d+\.\d{6}$")
@@ -48,8 +46,8 @@ def accept(store, scope, payload):
 def identity(settings):
     from slack_sdk import WebClient
 
-    token = os.environ.get(BOT_TOKEN, "")
-    app_token = os.environ.get(APP_TOKEN, "")
+    token = os.environ.get("APPLICATION_WRITER_SLACK_BOT_TOKEN", "")
+    app_token = os.environ.get("APPLICATION_WRITER_SLACK_APP_TOKEN", "")
     if not token.startswith("xoxb-") or not app_token.startswith("xapp-"):
         raise ValueError("manage.ps1 Secrets에서 전용 봇 토큰과 앱 수준 토큰을 입력하세요.")
     client = WebClient(token=token, timeout=15, retry_handlers=[])
@@ -79,7 +77,7 @@ def identity(settings):
 
 
 @contextmanager
-def connected(client, app_token, scope, store=None, wake=None, workspace=None):
+def connected(client, app_token, scope, store=None, wake=None, workspace=None, mentions=None):
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
 
@@ -99,7 +97,8 @@ def connected(client, app_token, scope, store=None, wake=None, workspace=None):
     def receive(connection, request):
         try:
             if store is not None and matching_app.is_set() and request.type == "events_api":
-                if (workspace and workspace.accept(request.payload)) or accept(store, scope, request.payload):
+                if ((workspace and workspace.accept(request.payload)) or (mentions and mentions.accept(request.payload))
+                        or accept(store, scope, request.payload)):
                     wake.set()
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
         except Exception as error:
@@ -198,6 +197,8 @@ def single_worker(runtime):
 
 
 def serve(runtime, settings, store, model):
+    from Agent.Common.mention_meeting import MentionMeeting
+
     with single_worker(runtime):
         client, token, scope = identity(settings)
         store.bind(scope)
@@ -206,7 +207,8 @@ def serve(runtime, settings, store, model):
         wake = threading.Event()
         worker = Writer(store, model, ROOT.parent.parent)
         workspace = WorkspaceTools("Application_Writer", runtime, client, scope)
-        with connected(client, token, scope, store, wake, workspace):
+        mentions = MentionMeeting("Application_Writer", runtime, client, scope, executable=model.binary)
+        with connected(client, token, scope, store, wake, workspace, mentions):
             LOG.info("Socket Mode 준비 완료 · %s", encode(scope))
             send_after = 0
             while not (runtime / "stop").exists():
@@ -217,7 +219,7 @@ def serve(runtime, settings, store, model):
                     send(store, client, scope, post, now)
                     send_after = time.monotonic() + 1.05
                     continue
-                if workspace.process_next():
+                if workspace.process_next() or mentions.process_next():
                     continue
                 if request := store.next_request():
                     try:

@@ -15,6 +15,7 @@ from .notion import save_managed_page
 REQUEST = "lead_meeting_record_request_v1"
 REPLY = "lead_meeting_record_reply_v1"
 KST = timezone(timedelta(hours=9))
+OPTION_LINE = re.compile(r"(?m)^(?:([A-Z]) · |• (?:\*([A-Z]) :\*|([A-Z]) :) )([^\r\n]+)$")
 
 
 def slack_app(event):
@@ -28,6 +29,16 @@ def url_ts(value, channel):
         raise Review("Slack 원문 링크가 승인된 프로젝트 채널과 일치하지 않습니다.")
     digits = value[len(prefix):]
     return digits[:10] + "." + digits[10:]
+
+
+def question_options(question):
+    # Slack can flatten the fallback text even when its rich-text block keeps the lines.
+    sections = ["".join(part.get("text", "") for part in section.get("elements", ()))
+                for block in question.get("blocks") or () if block.get("type") == "rich_text"
+                for section in block.get("elements", ()) if section.get("type") == "rich_text_section"]
+    source = "\n".join(sections) if sections else question["text"]
+    return [(plain or bold or rich, value)
+            for plain, bold, rich, value in OPTION_LINE.findall(unescape(source))]
 
 
 class LeadRecords:
@@ -124,8 +135,8 @@ class LeadRecords:
         if choice.startswith("직접 "):
             confirmed = choice[3:].strip()
         else:
-            options = dict(re.findall(r"(?m)^([A-Z]) · ([^\r\n]+)$", unescape(question_text)))
-            confirmed = options.get(choice)
+            matching = [value for option, value in question_options(question) if choice == option]
+            confirmed = matching[0] if len(matching) == 1 else None
         if not confirmed or confirmed != unescape(data["decision_text"]).strip():
             raise Review("인계의 확정 내용과 Slack 사용자 답변이 다릅니다.")
         root_text = root.get("text")
@@ -134,16 +145,45 @@ class LeadRecords:
         title = unescape(root_text.split("\n", 1)[0]).removeprefix("회의 ").strip()
         if not line(title, 140):
             raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
-        return title, {"confirmed": confirmed, "question": question_data["question"],
+        notes = []
+        for stamp, message in sorted(messages.items()):
+            if not thread < stamp < decision_ts or message.get("edited") or message.get("hidden"):
+                continue
+            kind, fields = metadata(message)
+            member = self.scope.senders.get(message.get("bot_id"))
+            if not member and self.scope.change_history:
+                member = self.scope.change_history.senders.get(message.get("bot_id"))
+            text = message.get("text", "").strip()
+            if not text:
+                continue
+            if (member and (not member.app_id or member.app_id == slack_app(message))
+                    and kind in {"lead_meeting_role_reply_v1", "agent_meeting_opinion_v1"}
+                    and (approved.members is None or message.get("user") in approved.members)):
+                if kind == "lead_meeting_role_reply_v1" and (fields.get("agenda_id") != data["agenda_id"]
+                                                            or fields.get("role") != member.role):
+                    continue
+                if fields.get("stage") in ("accepted", "delay"):
+                    continue
+                author = member.role
+            elif (message.get("user") == user and not slack_app(message) and not message.get("bot_id")
+                  and not re.match(r"^(결정|보류|수정|재개)\s+Q-|^회의 (상태|종합)$", text)):
+                author = "사용자"
+            else:
+                continue
+            notes.append(f"• {author} · {text}\n  {permalink(channel, stamp)}")
+        return title, notes, {"confirmed": confirmed, "question": question_data["question"],
                        "decision_ts": decision_ts, "decision_url": data["decision_url"],
                        "question_url": data["question_url"]}
 
-    def render(self, key, title, data, versions):
+    def render(self, key, title, data, versions, notes):
         current = max(map(int, versions))
         latest = versions[str(current)]
         history = [f"• v{n} · {entry['confirmed']}\n  결정 {entry['decision_url']}\n  질문 {entry['question_url']}"
                    for n, entry in sorted(versions.items(), key=lambda pair: int(pair[0]))]
-        return (f"회의록 식별자 {key}\n\n안건\n{title}\n{data['thread_url']}\n\n확정 결정\nv{current} · "
+        discussion = "\n\n의견과 근거\n" + "\n".join(notes) if notes else ""
+        return (f"회의록 식별자 {key}\n\n안건\n{title}\n{data['thread_url']}\n\n핵심 요약\n"
+                f"‘{latest['question']}’에 대해 사용자가 ‘{latest['confirmed']}’로 정했습니다."
+                f"{discussion}\n\n확정 결정\nv{current} · "
                 f"{latest['confirmed']}\n{latest['decision_url']}\n\n결정 변경 이력\n" + "\n".join(history))
 
     def process(self, event):
@@ -156,7 +196,7 @@ class LeadRecords:
         state = self.store.get("lead_meeting", key) or {"scope": digest([self.scope.version, binding]), "versions": {}}
         if state["scope"] != digest([self.scope.version, binding]):
             raise Review("기존 공식 회의록의 승인 범위를 확인해 주세요.")
-        title, decision = self.source(data, event["ts"], approved)
+        title, notes, decision = self.source(data, event["ts"], approved)
         version = str(data["decision_version"])
         prior = state["versions"].get(version)
         if prior and prior != decision:
@@ -170,7 +210,9 @@ class LeadRecords:
                               lambda: self.store.put("lead_meeting", key, state))
         state["versions"][version] = decision
         state["title"] = title
-        state["content"] = self.render(key, title, data, state["versions"])
+        if int(version) == max(map(int, state["versions"])):
+            state["notes"] = notes
+        state["content"] = self.render(key, title, data, state["versions"], state.get("notes", []))
         save_managed_page(self.notion, key, title, state["content"], state,
                           lambda: self.store.put("lead_meeting", key, state))
         stamp = datetime.fromtimestamp(float(decision["decision_ts"]), KST).strftime("%Y-%m-%d %H:%M:%S")

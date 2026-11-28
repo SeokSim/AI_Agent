@@ -13,7 +13,7 @@ ROLE_BRIEFS = {
     "Agent_Builder": ("어떤 구현 방식으로 범위를 충족할 수 있나요?", "구현 선택지·선행 조건·완료 기준"),
     "Application_Writer": ("문안에 반영할 근거와 수정 범위는 무엇인가요?", "문안 범위·표현 근거·검토 항목"),
     "Policy_Manager": ("어떤 공통 기준과 승인 또는 예외가 필요한가요?", "권고 기준·예외·검증 방법"),
-    "Position_Analyst": ("포지션 요건과 경험 근거에서 준비 우선순위는 무엇인가요?", "요건별 근거·공백·준비 순서"),
+    "Position_Analyst": ("요구사항과 대안을 비교했을 때 어떤 선택을 추천하나요?", "요건별 근거·차이·추천이 바뀌는 조건"),
     "Project_Coach": ("주어진 시간에 수행할 가장 작은 과제는 무엇인가요?", "실행 단계·시간·완료 기준"),
     "Project_Manager": ("어떤 프로젝트 사실과 자료를 근거로 사용할 수 있나요?", "확인 사실·원본 위치·미확인 사항"),
 }
@@ -27,6 +27,36 @@ QUESTION = "records_meeting_question_v1"
 RECORD_REQUEST = "lead_meeting_record_request_v1"
 RECORD_REPLY = "lead_meeting_record_reply_v1"
 BOT_EVENTS = frozenset({ROLE_REPLY, RECORD_REPLY})
+
+# These patterns route a request to *propose* a roster. Only the separate,
+# whole-message acceptance below can authorize a change in membership.
+MEETING_START = re.compile(
+    r"(?:회의|미팅)(?:를|을)?\s*(?:(?:이제|같이|바로)\s*)?"
+    r"(?:(?:시작|개최|진행|준비)(?:하자|합시다|해\s*(?:줘(?:요)?|주세요|보자|봅시다)|하죠|해)|"
+    r"열자|열어\s*(?:줘(?:요)?|주세요|보자)|잡자|잡아\s*(?:줘(?:요)?|주세요)|하자|합시다|하죠)(?:[.!。\s]*$)"
+)
+ROSTER_REQUEST = re.compile(r"(?:회의|프로젝트)\s*(?:참여자|참가자|초대|참여)\s*(?:명단|목록|역할)")
+
+
+def roster_action(text):
+    clean = re.sub(r"[.!。！\s]+$", "", text.strip())
+    if re.fullmatch(r"(?:지금은\s*|일단\s*|우선\s*)?(?:보류(?:해|하자|해줘|해\s*주세요)?|"
+                    r"(?:회의|초대)(?:는|를)?\s*(?:나중에|보류(?:하자|해줘)?|하지\s*마(?:세요)?))", clean):
+        return "hold"
+    assent = r"(?:응|네|예|그래|좋아(?:요)?|알겠(?:어|습니다))"
+    if re.fullmatch(assent, clean):
+        return "approve"
+    lead = rf"(?:{assent}[,.!，]?\s*)?"
+    if re.fullmatch(lead + r"(?:그렇게|말한\s*대로|제안한\s*대로|그대로|그\s*명단으로|이대로)\s*"
+                    r"(?:하자|합시다|해(?:\s*(?:줘(?:요)?|주세요))?|가자|가죠)", clean):
+        return "approve"
+    if re.fullmatch(lead + r"(?:(?:그|이|이대로|그대로|제안한|말한)\s*)?"
+                    r"(?:(?:참여\s*)?(?:명단|멤버|구성|인원|사람들)(?:으로|로|대로|을|를)?\s*)?"
+                    r"(?:모두\s*|다\s*|그대로\s*|그렇게\s*)?(?:회의(?:를)?\s*)?"
+                    r"(?:초대(?:하고\s*(?:회의(?:를)?\s*)?(?:시작|진행))?|시작|진행|승인|확정)"
+                    r"(?:하자|할게(?:요)?|합니다|합시다|해(?:\s*(?:줘(?:요)?|주세요))?|하죠|해도\s*돼(?:요)?)?", clean):
+        return "approve"
+    return "discuss"
 
 
 class MeetingInput(ValueError):

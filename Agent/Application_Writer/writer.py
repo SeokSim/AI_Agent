@@ -39,7 +39,10 @@ TRANSPORT_GUIDE = """
 정리본이 필요할 때만 source_requests에 project_catalog의 폴더명을 그대로 최대 3개 요청한다. 제공된 project_sources가 있으면 바로 판단한다.
 memo는 사용자가 읽을 안내나 검토 의견이다. 변경 없이 답하는 질문, 공고 적합성 검토, 대상 불명확은 changes를 빈 배열로 준다.
 Notion 검토에서 공유 범위가 요약·변경 근거·질문으로 지정되면 memo에 그 범위만 담고 changes를 빈 배열로 준다. Notion의 실제 본문 확인과 반영은 공유 범위 안에서 공용 도구 읽기·쓰기를 안내한다.
-본문의 변경은 회사·직무·문항별로 changes에 하나씩 준다. reason은 글감 선택 또는 수정 이유를 담는다.
+일반 프로젝트에서는 요청한 독자가 바로 쓸 본문을 작성한다. changes에 문서별로 한 항목씩 주고
+case.question에는 쓰임이 드러나는 문서 제목을 둔다. 해당하지 않는 company, role, posting은 빈 문자열이다.
+같은 일반 문서의 후속 수정은 기존 document_id와 제목으로 이어간다. 채용 제출 문서는 회사·직무·문항별로 구분한다.
+reason에는 내용 선택 또는 수정의 이유를 적는다.
 기존 문항이라면 documents의 해당 document_id와 case를 그대로 가져온다. 사용자가 식별 정보를 추가한 경우 반영한다.
 공고 번호나 링크가 있으면 case.posting에 적는다. 새로운 회사·직무·문항은 document_id=0을 사용한다.
 write는 새 글 또는 전체 구조 첨삭이다. body는 순수한 제출용 전체 본문이다. 제목·메모·분량 표시를 본문에 넣지 않는다.
@@ -218,7 +221,9 @@ def document_change(store, change, documents, current_request):
     def visible(revision_id):
         if mode == "write" and change["reason"]:
             yield from chunks("작성 방향\n" + change["reason"])
-        label = "바로 붙여넣을 수정문" if mode == "replace" else "제출용 본문"
+        label = "제출용 본문" if any(case[key] for key in ("company", "role", "posting")) else "문서 본문"
+        if mode == "replace":
+            label = "바로 붙여넣을 수정문"
         header = "\n".join(value for value in (description, f"{label} · 버전 {revision_id}") if value)
         yield from chunks(header)
         yield from chunks(fragment if mode == "replace" else body)

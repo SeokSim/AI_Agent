@@ -18,9 +18,9 @@ from Agent.Project_Lead.storage import Store
 
 SCOPE = dict(team_id="TTEAM", app_id="ALEAD", channel_id="CHUB", user_id="UOWNER",
              bot_id="BLEAD", bot_user_id="ULEAD")
-PAGE_ID = "4253d1ec-6409-8184-bdfe-d03fc0a0b72a"
+PAGE_ID = "00000000-0000-4000-8000-000000000001"
 PAGE_URL = "https://app.notion.com/p/" + PAGE_ID.replace("-", "")
-VERSION = "AA-20261128-v1"
+VERSION = "demo-v1"
 SOURCE_QUOTE = "첫 단계의 예상 소요 시간은 두 시간입니다."
 SOURCE_BODY = f"자료 버전 · {VERSION}\n\n{SOURCE_QUOTE}"
 ROLES = {
@@ -68,10 +68,13 @@ class FakeSlack:
         return {"members": sorted(self.members[channel])}
 
     def conversations_invite(self, *, channel, users):
-        self.invites.append(users)
-        if users in self.fail_invitation:
+        targets = users.split(",")
+        if self.fail_invitation.intersection(targets) and len(targets) > 1:
+            raise ValueError("invite_failed")
+        self.invites.extend(targets)
+        if self.fail_invitation.intersection(targets):
             raise TimeoutError
-        self.members[channel].add(users)
+        self.members[channel].update(targets)
         return {"ok": True}
 
     def bots_info(self, *, bot):
@@ -91,6 +94,9 @@ class FakeSlack:
 
     def conversations_replies(self, *, channel, ts, **kwargs):
         return {"messages": [p for p in self.posts if (p["channel"], p["thread_ts"]) == (channel, ts)]}
+
+    def conversations_history(self, *, channel, **kwargs):
+        return {"messages": [p for p in self.posts if p["channel"] == channel and not p["thread_ts"]]}
 
 
 class TestMeetings(unittest.TestCase):
@@ -215,6 +221,145 @@ class TestMeetings(unittest.TestCase):
         self.assertEqual(self.analysis[-1][1][0]["text"], "개인 과제 두 개의 우선순위")
         self.assertEqual(self.analysis[-1][2], ["가상 안건"])
 
+    def roster_model(self, context):
+        self.roster_context = context
+        roles = (["Project_Coach"] if "코치만" in context["request"] else ["Project_Coach", "Position_Analyst"])
+        return {"question": "", "title": "포트폴리오 방향", "project_id": "", "channel_name": "portfolio-planning",
+                "goal": "지원 준비", "scope": "첫 주의 범위", "opening": "이번 주에 보여 줄 결과물은 무엇일까요?",
+                "discussion": "", "participants": [{"role": role, "reason": "과제와 경험을 비교합니다."} for role in roles]}
+
+    def test_natural_roster_approval_one_batch_and_one_opening(self):
+        root = self.dispatch("CHUB", "지원용 포트폴리오가 목적이야.").get("event")["ts"]
+        self.run_pending()
+        self.model.propose_roster = self.roster_model
+        self.dispatch("CHUB", "이제 회의를 시작하자", root)
+        self.run_pending()
+        self.assertIn("포트폴리오", self.roster_context["thread"][0]["request"])
+        self.assertIn("Position_Analyst", self.slack.posts[-1]["text"])
+        self.assertEqual(self.slack.created, 0)
+        self.dispatch("CHUB", "그 명단으로 초대해도 될까?", root)
+        self.run_pending()
+        self.dispatch("CHUB", "아직 승인 안 해. 코치만 필요해", root)
+        self.run_pending()
+        self.assertIn("Project_Coach", self.slack.posts[-1]["text"])
+        self.assertNotIn("Position_Analyst", self.slack.posts[-1]["text"])
+        self.assertEqual(self.slack.created, 0)
+        self.restart()
+        self.model.propose_roster = self.roster_model
+        self.dispatch("CHUB", "그 명단으로 시작해줘", root, user="UOTHER")
+        self.run_pending()
+        self.assertEqual(self.slack.created, 0)
+        approved = self.dispatch("CHUB", "좋아, 그 명단으로 시작해줘.", root)
+        self.run_pending()
+        self.service.receive(approved)
+        self.run_pending()
+        self.assertEqual(self.slack.members["CNEW1"], {"UOWNER", "ULEAD", "UCOACH"})
+        self.assertEqual(self.flow.conversation_context(root)["joined_roles"], ["Project_Coach"])
+        kickoff = [p for p in self.slack.posts if p["channel"] == "CNEW1"]
+        self.assertEqual(len(kickoff), 1)
+        self.assertIsNone(kickoff[0]["thread_ts"])
+        self.assertIn("결과물", kickoff[0]["text"])
+        self.assertEqual(self.slack.created, 1)
+
+    def test_partial_natural_roster_retries_only_missing_and_opens_after_last_invite(self):
+        self.model.propose_roster = self.roster_model
+        self.slack.fail_invitation.add("UCOACH")
+        root = self.dispatch("CHUB", "포트폴리오 프로젝트 회의를 시작해줘")["event"]["ts"]
+        self.run_pending()
+        self.dispatch("CHUB", "응", root)
+        self.run_pending()
+        self.assertFalse(any(p["channel"] == "CNEW1" for p in self.slack.posts))
+        self.assertEqual(self.flow.state.project_for("CNEW1")["phase"], "partial")
+        self.restart()
+        self.slack.fail_invitation.clear()
+        self.dispatch("CHUB", "남은 초대 다시 해줘", root)
+        self.run_pending()
+        self.assertEqual(self.slack.invites.count("UPOS"), 1)
+        self.assertEqual(self.flow.state.project_for("CNEW1")["phase"], "ready")
+        self.assertEqual(sum(p["channel"] == "CNEW1" for p in self.slack.posts), 1)
+
+    def test_unchanged_roster_reuses_channel_and_new_thread_without_another_approval(self):
+        self.model.propose_roster = self.roster_model
+        root = self.dispatch("CHUB", "포트폴리오 프로젝트 회의를 시작하자")["event"]["ts"]
+        self.run_pending()
+        self.dispatch("CHUB", "그 명단으로 회의 시작해줘", root)
+        self.run_pending()
+        invites = self.slack.invites[:]
+        self.dispatch("CHUB", "다음 주 회의를 열어보자", root)
+        self.run_pending()
+        meetings = [p for p in self.slack.posts if p["channel"] == "CNEW1"]
+        self.assertEqual(len(meetings), 2)
+        self.assertTrue(all(post["thread_ts"] is None for post in meetings))
+        self.assertEqual(self.slack.invites, invites)
+        self.assertEqual(self.slack.created, 1)
+
+    def test_same_title_in_other_threads_requires_project_or_channel_identification(self):
+        def named_project(context):
+            project = next((key for key in ("DEMO-ONE", "DEMO-TWO") if key in context["request"]), "")
+            name = "demo-two" if project == "DEMO-TWO" else "demo-one"
+            return {**self.roster_model(context), "title": "전시 설치", "project_id": project, "channel_name": name}
+
+        self.model.propose_roster = named_project
+        for project in ("DEMO-ONE", "DEMO-TWO"):
+            root = self.dispatch("CHUB", f"{project} 회의를 시작하자")["event"]["ts"]
+            self.run_pending()
+            self.dispatch("CHUB", "응", root)
+            self.run_pending()
+        self.assertEqual(self.flow.state.project_for("CNEW2")["project"], "DEMO-TWO")
+        self.assertEqual(sum(p["channel"] == "CNEW1" for p in self.slack.posts), 1)
+        other = self.dispatch("CHUB", "전시 설치 회의를 시작하자")["event"]["ts"]
+        self.run_pending()
+        self.assertIn("기존 채널을 지정", self.slack.posts[-1]["text"])
+        self.dispatch("CHUB", "<#CNEW2|demo-two>에서 회의를 시작하자", other)
+        self.run_pending()
+        self.dispatch("CHUB", "응", other)
+        self.run_pending()
+        self.assertEqual(sum(p["channel"] == "CNEW2" for p in self.slack.posts), 2)
+        self.assertEqual(self.slack.created, 2)
+
+    def test_invite_directory_cannot_reassign_a_configured_role_identity(self):
+        with self.assertRaisesRegex(ValueError, "중복 ID"):
+            Meetings(self.base, self.slack, SCOPE, self.model, {"Project_Coach": ROLES["Project_Coach"]},
+                     directory_roles={"Position_Analyst": ROLES["Project_Coach"]})
+
+    def test_mention_directory_invite_and_lost_opening_are_independent_of_formal_reviewer_access(self):
+        dedicated = dict(ROLES)
+        dedicated.pop("Position_Analyst")
+        self.flow = Meetings(self.base, self.slack, SCOPE, self.model, dedicated, directory_roles=ROLES)
+        self.service.meetings = self.flow
+        self.model.propose_roster = self.roster_model
+        root = self.dispatch("CHUB", "포트폴리오 회의를 시작해줘")["event"]["ts"]
+        self.run_pending()
+        self.dispatch("CHUB", "응", root)
+        self.service.process_next()
+        self.service.post_next(time.time())
+        self.service.process_next()
+        self.slack.lose_post = True
+        self.service.post_next(time.time())
+        self.run_pending(future=600)
+        project = self.flow.state.project_for("CNEW1")
+        self.assertIn("Position_Analyst", project["body"]["verified"])
+        self.assertIsNone(self.flow.participant(project, "Position_Analyst"))
+        self.assertEqual(1, sum(not p["thread_ts"] and p["channel"] == "CNEW1" for p in self.slack.posts))
+        with self.flow.state.db() as db:
+            self.assertEqual("sent", db.execute("SELECT state FROM lead_outbox WHERE thread=''").fetchone()[0])
+
+    def test_natural_roster_cannot_approve_unpublished_list_or_accept_other_thread(self):
+        self.model.propose_roster = self.roster_model
+        root = self.dispatch("CHUB", "이번 회의를 시작하자")["event"]["ts"]
+        self.service.process_next()
+        # The request reached Slack before the bot actually published the roster.
+        self.dispatch("CHUB", "그대로 초대해줘", root)
+        self.run_pending()
+        self.dispatch("CHUB", "그대로 초대해줘")
+        self.run_pending()
+        self.assertEqual(self.slack.created, 0)
+        self.dispatch("CHUB", "회의는 보류하자", root)
+        self.run_pending()
+        self.dispatch("CHUB", "응", root)
+        self.run_pending()
+        self.assertEqual(self.slack.created, 0)
+
     def test_new_approved_proposal_adds_a_role_to_the_same_channel(self):
         _, channel = self.provision("Project_Coach")
         root, token = self.propose(roles="Project_Coach, Records_Coordinator", extra=f"\n기존채널: {channel}")
@@ -279,6 +424,38 @@ class TestMeetings(unittest.TestCase):
         self.assertEqual(self.meeting(thread)["stage"], "material_pending")
         self.assertEqual(self.consultations, [])
         self.assertEqual(self.posts(QUESTION, thread), [])
+
+    def test_revision_checks_new_version_in_same_thread_before_accepting_decision(self):
+        _, channel = self.provision("Project_Coach, Records_Coordinator")
+        thread = self.start_meeting(channel, "Project_Coach", f"\n사전자료: {PAGE_URL} | {VERSION}")
+        request, = self.posts(ROLE_REQUEST, thread)
+        self.respond(channel, thread, request, pre_read_version=VERSION, pre_read_quote=SOURCE_QUOTE)
+        self.run_pending()
+        first, = self.posts(QUESTION, thread)
+        previous = first["metadata"]["event_payload"]["id"]
+        v2 = "demo-v2"
+        self.dispatch(channel, f"수정 {previous} 다음 적용 범위\n사전자료: {PAGE_URL} | {v2}"
+                               "\n선택지: 기존 역할부터 적용 | 다음 역할까지 준비", thread)
+        self.run_pending()
+        self.assertEqual(self.meeting(thread)["stage"], "material_pending")
+        self.assertEqual(len(self.posts(QUESTION, thread)), 1)
+        self.dispatch(channel, f"결정 {previous} A", thread)
+        self.run_pending()
+        self.assertEqual(self.meeting(thread)["decision_log"], [])
+
+        self.restart()
+        self.pre_read_body = SOURCE_BODY.replace(VERSION, v2)
+        self.dispatch(channel, "자료 재확인", thread)
+        self.run_pending()
+        _, revised = self.posts(QUESTION, thread)
+        question_id = revised["metadata"]["event_payload"]["id"]
+        self.assertNotEqual(question_id, previous)
+        self.assertIn(f"확인한 사전 자료 · {v2}", revised["text"])
+        self.assertIn(f"이전 회신 자료 {VERSION}", revised["text"])
+        self.dispatch(channel, f"결정 {question_id} A", thread)
+        self.run_pending()
+        handoff, = self.posts(RECORD_REQUEST, thread)
+        self.assertEqual(handoff["metadata"]["event_payload"]["pre_read"]["version"], v2)
 
     def test_approval_id_another_thread_dedup_and_reuse(self):
         hub, token = self.propose()

@@ -16,7 +16,7 @@ from Agent.Records_Coordinator.contracts import CHANGE, QUESTION, ChangeHistory,
 from Agent.Records_Coordinator.git_records import GitError, GitRecords
 from Agent.Records_Coordinator.notion import Notion, paragraph
 from Agent.Records_Coordinator.sheets import HEADERS, Sheets
-from Agent.Records_Coordinator.slack_runtime import RECEIPT, Slack, Worker
+from Agent.Records_Coordinator.slack_runtime import RECEIPT, Slack, Worker, connect
 from Agent.Records_Coordinator.storage import Store, worker_lock
 
 
@@ -612,6 +612,39 @@ class NotionContractTests(unittest.TestCase):
 
 
 class EntryTests(unittest.TestCase):
+    def test_meeting_mention_in_both_worker_modes_stays_out_of_official_records(self):
+        for workspace_only in (True, False):
+            with self.subTest(workspace_only=workspace_only), TemporaryDirectory() as directory:
+                runtime = Path(directory)
+                slack = Mock(user="UOWN", scope={"team_id": "TTEST", "app_id": "ATEST",
+                                                "user_id": USER, "channel_id": CHANNEL})
+                worker = None if workspace_only else Mock()
+                if worker:
+                    worker.deliver.return_value = worker.process.return_value = False
+                socket = Mock(message_listeners=[], socket_mode_request_listeners=[])
+                payload = {"event": {"type": "app_mention", "text": "<@UOWN> 기록 기준을 설명해 줘"}}
+                frame = SimpleNamespace(type="events_api", envelope_id="Etest", payload=payload)
+
+                def startup():
+                    socket.message_listeners[0](socket, {"type": "hello", "connection_info": {"app_id": "ATEST"}}, "")
+                    socket.socket_mode_request_listeners[0](socket, frame)
+
+                socket.connect.side_effect = startup
+                with (patch("slack_sdk.socket_mode.SocketModeClient", return_value=socket),
+                      patch("Agent.Common.mention_meeting.MentionMeeting") as make_mentions):
+                    mentions = make_mentions.return_value
+                    mentions.accept.return_value = True
+                    def finish_mention():
+                        (runtime / "stop").touch()
+                        return True
+                    mentions.process_next.side_effect = finish_mention
+                    connect(slack, "xapp-test", "ATEST", runtime, worker, workspace_only=workspace_only)
+                mentions.accept.assert_called_once_with(payload)
+                mentions.process_next.assert_called_once()
+                socket.send_socket_mode_response.assert_called_once()
+                if worker:
+                    worker.intake.assert_not_called()
+
     def test_history_configuration_rejects_records_role_and_app_as_publishers(self):
         values = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
         for role, app_id in (("Records_Coordinator", "AOTHER"), ("Agent_Builder", values["slack"]["app_id"])):

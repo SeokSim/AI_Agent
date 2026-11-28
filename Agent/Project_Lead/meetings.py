@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+from html import escape
 
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Position_Analyst.codex_model import AnalysisError
@@ -13,8 +14,8 @@ from Agent.Project_Coach.storage import encode
 
 from .meeting_protocol import (
     BOT_EVENTS, CHANNEL, KEY, QUESTION, RECORD_REPLY, RECORD_REQUEST, ROLE_REPLY, ROLE_REQUEST,
-    TS, MeetingInput, agenda_spec, is_text, metadata, notion_url, options_for, permalink,
-    project_proposal, role_result,
+    TS, MEETING_START, ROSTER_REQUEST, MeetingInput, agenda_spec, fields, is_text, metadata, notion_url, options_for, permalink,
+    pre_read_spec, project_proposal, role_result, roster_action,
 )
 from .meeting_store import MeetingStore
 from .project_channels import ProjectChannels, permalink_channel, slack_error, trusted_roles
@@ -23,6 +24,7 @@ from .project_channels import ProjectChannels, permalink_channel, slack_error, t
 LOG = logging.getLogger("project_lead")
 DELIVERY_NOTE = "lead_meeting_delivery_v1"
 HUB_COMMAND = re.compile(r"^프로젝트 (제안|승인|보류|재시도|채널 확인|미생성 확인)(?:\s|$)")
+ROSTER_RETRY = re.compile(r"(?:남은|실패한|대기\s*중인)\s*초대(?:를)?\s*(?:다시|재시도)\s*(?:해\s*(?:줘|주세요)|하자)[.!]?")
 
 
 class AwaitingDelivery(Exception):
@@ -39,11 +41,16 @@ def bot_app(event):
 
 
 class Meetings:
-    def __init__(self, base, client, scope, model, role_config):
+    def __init__(self, base, client, scope, model, role_config, *, directory_roles=None):
         self.state = MeetingStore(base)
         self.scope, self.client, self.model = scope, client, model
         self.roles = trusted_roles(role_config, scope)
-        self.channels = ProjectChannels(self.state, client, scope, self.roles)
+        directory = {role: {k: identity[k] for k in ("app_id", "bot_id", "bot_user_id")}
+                     for role, identity in (directory_roles or {}).items() if role != "Project_Lead"}
+        for role in self.roles.keys() & directory.keys():
+            if any(self.roles[role][k] != directory[role][k] for k in ("app_id", "bot_id", "bot_user_id")):
+                raise ValueError(f"{role}의 회의 앱 신원이 기존 운영 설정과 다릅니다.")
+        self.channels = ProjectChannels(self.state, client, scope, trusted_roles({**directory, **self.roles}, scope))
 
     def recover(self):
         self.state.recover(time.time())
@@ -74,8 +81,22 @@ class Meetings:
         bot = event.get("bot_id")
         if channel == self.scope["channel_id"]:
             if (bot or event.get("app_id") or event.get("user") != self.scope["user_id"]
-                    or not isinstance(event.get("text"), str) or not HUB_COMMAND.match(event["text"].strip())):
+                    or not isinstance(event.get("text"), str)):
                 return False
+            text = event["text"].replace(f"<@{self.scope['bot_user_id']}>", "").strip()
+            if not text:
+                return False
+            if not HUB_COMMAND.match(text):
+                with self.state.db() as db:
+                    dialog = self.roster_dialog(db, thread, event["user"])
+                if dialog.get("state") == "approved" and dialog.get("project") and ROSTER_RETRY.fullmatch(text):
+                    text = "프로젝트 재시도 " + dialog["project"]
+                elif (dialog.get("state") not in {"pending", "clarifying"} and not MEETING_START.search(text)
+                      and not ROSTER_REQUEST.search(text)):
+                    return False
+                else:
+                    row["roster"] = True
+            row["text"] = text
             self.state.accept(row, event_id, event["user"])
             return True
         link = self.state.project_for(channel)
@@ -98,6 +119,11 @@ class Meetings:
         elif (via_metadata or event.get("app_id") or event.get("subtype") == "bot_message"
               or event.get("user") not in link["body"].get("active_users", ())
               or not isinstance(event.get("text"), str)):
+            return False
+        elif (re.search(r"<@[UW][A-Z0-9]+(?:\|[^>]+)?>", event["text"])
+              and not re.match(r"^(?:결정|보류|수정|재개)\s+Q-[0-9-]+(?:\s|$)", event["text"].lstrip())
+              and not (event["text"].startswith("회의 ") and "\n목표:" in event["text"] and "\n결정:" in event["text"])):
+            # The mention receiver owns conversational turns, including mentions of other roles.
             return False
         actor = f"{bot}:metadata" if via_metadata else (bot or event["user"])
         self.state.accept(row, event_id, actor)
@@ -142,12 +168,174 @@ class Meetings:
     def notice(self, db, event, text):
         self.queue(db, "event-" + event["receipt"], event["channel"], event["thread_ts"], text)
 
+    @staticmethod
+    def roster_dialog(db, thread, user):
+        row = db.execute("SELECT body FROM lead_roster_dialogs WHERE thread=? AND owner=?",
+                         (thread, user)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    @staticmethod
+    def save_dialog(db, event, **data):
+        db.execute("INSERT OR REPLACE INTO lead_roster_dialogs VALUES(?,?,?)",
+                   (event["thread_ts"], event["user"], encode(data)))
+
+    def conversation_context(self, thread):
+        with self.state.db() as db:
+            dialog = self.roster_dialog(db, thread, self.scope["user_id"])
+            if dialog.get("state") != "approved":
+                return None
+            row = db.execute("SELECT * FROM lead_projects WHERE project=? AND team=?",
+                             (dialog["project"], self.scope["team_id"])).fetchone()
+        if not row:
+            return None
+        body = json.loads(row["body"])
+        return {"project": body.get("title") or row["project"], "approved_roles": body["roles"],
+                "joined_roles": list(body.get("verified", {})), "waiting": body.get("waiting", {}),
+                "project_channel": permalink_channel(row["channel"]) if row["channel"] else None}
+
+    def plan_roster(self, event):
+        thread = event["thread_ts"]
+        with self.state.db() as db:
+            dialog = self.roster_dialog(db, thread, event["user"])
+            action = roster_action(event["text"])
+            if (dialog.get("state") == "pending" and action in {"approve", "hold"}
+                    or dialog.get("state") == "clarifying" and action == "hold"):
+                return
+            previous = db.execute("""SELECT body FROM lead_project_proposals
+                WHERE hub_thread=? AND user_id=? ORDER BY rowid DESC LIMIT 1""", (thread, event["user"])).fetchone()
+            history = [dict(r) for r in db.execute("""SELECT substr(text,1,3500) AS request,
+                substr(reply,1,2000) AS reply FROM requests WHERE thread=? AND ts<? ORDER BY ts DESC LIMIT 6""",
+                                                    (thread, event["ts"]))]
+            checkpoint = db.execute("SELECT checkpoint FROM threads WHERE root=?", (thread,)).fetchone()
+        context = {"request": event["text"], "thread": history[::-1],
+                   "last_clarification": dialog.get("clarification"),
+                   "earlier_request": dialog.get("request"),
+                   "confirmed": json.loads(checkpoint[0]) if checkpoint else {},
+                   "previous": json.loads(previous[0]) if previous else None,
+                   "available_roles": sorted(self.channels.roles)}
+        try:
+            result = self.model.propose_roster(context)
+            if not isinstance(result, dict):
+                raise AnalysisError("참여 명단을 받지 못했습니다.")
+        except AnalysisError:
+            result = {"question": "참여 명단 초안을 준비하지 못했습니다. 같은 스레드에서 다시 말씀해 주세요."}
+        event["roster_plan"] = result
+        event["source_context"] = "\n".join([event["text"], *(item["request"] or "" for item in history)])
+
+    def roster_hub(self, db, event):
+        thread, owner = event["thread_ts"], event["user"]
+        db.execute("INSERT OR IGNORE INTO threads(root) VALUES(?)", (thread,))
+        dialog = self.roster_dialog(db, thread, owner)
+        action = roster_action(event["text"])
+        if dialog.get("state") in {"pending", "clarifying"} and action == "hold":
+            if proposal_id := dialog.get("token"):
+                db.execute("UPDATE lead_project_proposals SET body=json_set(body,'$.held',json('true')) "
+                           "WHERE approval=?", (proposal_id,))
+            self.save_dialog(db, event, state="held")
+            self.notice(db, event, "이번 명단의 초대를 보류했습니다.")
+            return
+        if dialog.get("state") == "pending" and action == "approve":
+            delivered = db.execute("SELECT state,slack_ts FROM lead_outbox WHERE delivery=?",
+                                   (dialog["delivery"],)).fetchone()
+            if not delivered or delivered["state"] != "sent" or not delivered["slack_ts"] or delivered["slack_ts"] >= event["ts"]:
+                self.notice(db, event, "참여 명단을 게시한 뒤 그 명단을 확인해 주세요.")
+                return
+            self.hub(db, {**event, "text": f"프로젝트 승인 {dialog['project']} {dialog['token']}"})
+            self.save_dialog(db, event, state="approved", project=dialog["project"])
+            return
+        if dialog.get("state") == "pending":
+            # Supersede the old permission even when the revised discussion needs clarification.
+            db.execute("UPDATE lead_project_proposals SET body=json_set(body,'$.held',json('true')) WHERE approval=?",
+                       (dialog["token"],))
+        plan = event["roster_plan"]
+        if question := plan.get("question"):
+            message = escape(str(question)[:350], quote=False)
+            self.save_dialog(db, event, state="clarifying", request=event["text"], clarification=message)
+            self.notice(db, event, message)
+            return
+        required = {"title": 100, "goal": 400, "scope": 400, "opening": 300}
+        participants = plan.get("participants")
+        if (any(not is_text(plan.get(key), limit) for key, limit in required.items())
+                or not matches(r"[a-z0-9][a-z0-9-]{0,69}", plan.get("channel_name"))
+                or not isinstance(participants, list)
+                or any(not isinstance(p, dict) or not isinstance(p.get("role"), str) or p["role"] not in self.channels.roles
+                       or not is_text(p.get("reason"), 200) for p in participants)):
+            self.save_dialog(db, event, state="clarifying", request=event["text"])
+            self.notice(db, event, "프로젝트 이름과 첫 회의 목적을 한 문장으로 알려 주세요. 참여 역할을 다시 제안하겠습니다.")
+            return
+        reasons = {p["role"]: escape(p["reason"], quote=False) for p in participants}
+        title, goal, bounds, opening = [escape(plan[k].strip(), quote=False) for k in required]
+        previous = db.execute("SELECT body FROM lead_project_proposals WHERE hub_thread=? AND user_id=? "
+                              "ORDER BY rowid DESC LIMIT 1", (thread, owner)).fetchone()
+        prior = json.loads(previous[0]) if previous else {}
+        official = plan.get("project_id")
+        source = event["source_context"]
+        confirmed_id = matches(KEY, official) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(official)}(?![A-Za-z0-9_-])", source)
+        if confirmed_id:
+            project = official
+        elif prior.get("title") == title:
+            project = prior["project"]
+        else:
+            project = "PRJ-" + event["ts"].replace(".", "")
+        existing = db.execute("SELECT * FROM lead_projects WHERE team=? AND project=?",
+                              (self.scope["team_id"], project)).fetchone()
+        if not existing and not confirmed_id:
+            candidates = db.execute("SELECT * FROM lead_projects WHERE team=? AND json_extract(body,'$.title')=?",
+                                    (self.scope["team_id"], title)).fetchall()
+            named = [row for row in candidates if row["channel"] and (
+                re.search(rf"#{re.escape(row['name'])}(?![a-z0-9-])", source)
+                or re.search(rf"<#{re.escape(row['channel'])}(?:\|[^>]+)?>", source))]
+            if len(named) == 1:
+                existing = named[0]
+            elif candidates:
+                question = f"‘{title}’이라는 이름의 프로젝트가 이미 있습니다. 기존 채널을 지정하거나 새 프로젝트 이름을 알려 주세요."
+                self.save_dialog(db, event, state="clarifying", request=event["text"], clarification=question)
+                self.notice(db, event, question)
+                return
+        existing_roles = []
+        if existing:
+            old = self.state.unpack(existing)["body"]
+            project, name, channel = existing["project"], existing["name"], existing["channel"]
+            if not channel or old["owner"] != owner or existing["phase"] not in {"ready", "partial"}:
+                raise MeetingInput("이 프로젝트의 기존 채널 연결이 진행 중입니다. 연결 결과를 확인한 뒤 이어갑니다.")
+            users, existing_roles = old["users"], old["roles"]
+            title = old.get("title") or title
+        else:
+            name, channel, users = plan["channel_name"], None, [owner]
+        collision = db.execute("SELECT project FROM lead_projects WHERE team=? AND name=? AND project<>?",
+                               (self.scope["team_id"], name, project)).fetchone()
+        if collision:
+            self.save_dialog(db, event, state="clarifying", request=event["text"])
+            self.notice(db, event, f"#{name} 채널은 다른 프로젝트에 연결되어 있습니다. 프로젝트나 새 채널 이름을 알려 주세요.")
+            return
+        proposal_id = "P-" + event["ts"].replace(".", "")
+        roles = list(dict.fromkeys([*existing_roles, *reasons]))
+        data = dict(project=project, name=name, title=title, users=users, roles=roles, goal=goal, bounds=bounds,
+                    existing=channel, opening=opening, conversational=True)
+        db.execute("INSERT OR IGNORE INTO lead_project_proposals VALUES(?,?,?,?)", (proposal_id, thread, owner, encode(data)))
+        if (existing and existing["phase"] == "ready" and set(roles) == set(existing_roles)
+                and MEETING_START.search(event["text"]) and dialog.get("state") not in {"pending", "clarifying"}):
+            self.channels.open_conversation(db, project, channel, data, proposal_id)
+            self.save_dialog(db, event, state="approved", project=project)
+            self.notice(db, event, f"{title}의 기존 참여 명단으로 {permalink_channel(channel)}에서 회의를 시작합니다.")
+            return
+        self.save_dialog(db, event, state="pending", project=project, token=proposal_id, delivery="event-" + event["receipt"])
+        lines = [f"{title} 회의 참여 제안", f"목표 · {goal}", f"범위 · {bounds}", f"비공개 채널 · #{name}",
+                 "참여 · 요청자와 Project_Lead" + (", " + ", ".join(existing_roles) if existing_roles else "")]
+        if note := plan.get("discussion"):
+            lines.append(escape(str(note)[:400], quote=False))
+        lines.extend(f"• {role} — {reason}" for role, reason in reasons.items() if role not in existing_roles)
+        lines.append("이 명단으로 초대하고 첫 회의를 시작할까요? 바꾸고 싶은 역할도 말씀해 주세요.")
+        self.notice(db, event, "\n".join(lines))
+
     def process(self):
         now = time.time()
         record = self.state.next_event(now)
         if record is None:
             return self.channels.process() or self.review()
         event = record["body"]
+        if event.get("roster"):
+            self.plan_roster(event)
         if event["via_metadata"]:
             try:
                 event = self.resolve_event(event)
@@ -162,7 +350,9 @@ class Meetings:
             if event:
                 event["receipt"] = record["event_id"]
                 try:
-                    if event["channel"] == self.scope["channel_id"]:
+                    if event.get("roster"):
+                        self.roster_hub(db, event)
+                    elif event["channel"] == self.scope["channel_id"]:
                         self.hub(db, event)
                     else:
                         self.in_project(db, event)
@@ -189,16 +379,16 @@ class Meetings:
                                   (self.scope["team_id"], data["name"])).fetchone()
             if previous and previous["project"] != data["project"]:
                 raise MeetingInput("같은 채널명이 다른 프로젝트에 연결돼 있습니다. 프로젝트 ID와 이름을 확인해 주세요.")
-            token = "P-" + event["ts"].replace(".", "")
+            proposal_id = "P-" + event["ts"].replace(".", "")
             db.execute("INSERT OR IGNORE INTO lead_project_proposals VALUES(?,?,?,?)",
-                       (token, thread, user, encode(data)))
+                       (proposal_id, thread, user, encode(data)))
             channel = permalink_channel(data["existing"]) if data["existing"] else data["name"]
             roles = ", ".join(data["roles"]) or "Project_Lead"
             users = ", ".join(data["users"])
             self.notice(db, event, f"착수 제안 {data['project']}\n목적 · {data['goal']}\n"
                         f"범위 · {data['bounds']}\n비공개 채널 · {channel}\n"
                         f"초대 사용자 · {users}\n참여 역할 · {roles}\n"
-                        f"이 범위를 승인하려면 같은 스레드에 프로젝트 승인 {data['project']} {token} 을 보내 주세요.")
+                        f"이 범위를 승인하려면 같은 스레드에 프로젝트 승인 {data['project']} {proposal_id} 을 보내 주세요.")
             return
         hold = re.fullmatch(rf"프로젝트 보류\s+({KEY})", text)
         if hold:
@@ -214,12 +404,12 @@ class Meetings:
             return
         approval = re.fullmatch(rf"프로젝트 승인\s+({KEY})\s+({KEY})", text)
         if approval:
-            project, token = approval.groups()
+            project, proposal_id = approval.groups()
             proposed = db.execute("""SELECT * FROM lead_project_proposals
                 WHERE approval=? AND hub_thread=? AND user_id=? AND approval=(
                     SELECT approval FROM lead_project_proposals
                     WHERE hub_thread=? AND user_id=? ORDER BY rowid DESC LIMIT 1
-                )""", (token, thread, user, thread, user)).fetchone()
+                )""", (proposal_id, thread, user, thread, user)).fetchone()
             if not proposed or json.loads(proposed["body"])["project"] != project:
                 raise MeetingInput("이 스레드의 최신 착수 제안에서 프로젝트 ID와 승인 코드를 확인해 주세요.")
             data = json.loads(proposed["body"])
@@ -236,21 +426,30 @@ class Meetings:
                     if (row["phase"] not in {"ready", "partial"} or not row["channel"]
                             or data["existing"] != row["channel"] or not set(old["roles"]) < set(data["roles"])):
                         raise MeetingInput("역할을 추가하려면 기존 채널 ID와 현재 역할 전체를 새 착수 제안에 넣어 주세요.")
-                    updated = {**old, **data, "approval": token, "hub_thread": thread, "attempt": old["attempt"] + 1,
+                    updated = {**old, **data, "approval": proposal_id, "hub_thread": thread, "attempt": old["attempt"] + 1,
                                "approval_url": permalink(event["channel"], event["ts"])}
                     db.execute("UPDATE lead_projects SET phase='approved',body=? WHERE project=?",
                                (encode(updated), project))
                     self.notice(db, event, f"프로젝트 {project}의 추가 역할이 승인됐습니다. 기존 채널의 멤버십을 대조합니다.")
                     return
                 if row["channel"] and row["phase"] in {"ready", "partial"}:
-                    self.notice(db, event, f"기존 프로젝트 채널 {permalink_channel(row['channel'])}에서 새 회의 스레드를 열어 주세요.")
+                    if data.get("conversational") and row["phase"] == "ready":
+                        self.channels.open_conversation(db, project, row["channel"], data, proposal_id)
+                        self.notice(db, event, f"{data['title']}의 기존 참여 명단으로 {permalink_channel(row['channel'])}에서 회의를 시작합니다.")
+                    elif row["phase"] == "partial" and data.get("conversational"):
+                        updated = {**old, **data, "approval": proposal_id, "hub_thread": thread, "attempt": old["attempt"] + 1,
+                                   "approval_url": permalink(event["channel"], event["ts"])}
+                        db.execute("UPDATE lead_projects SET phase='approved',body=? WHERE project=?", (encode(updated), project))
+                        self.notice(db, event, "기존 명단에서 아직 참여하지 못한 역할의 초대를 이어갑니다.")
+                    else:
+                        self.notice(db, event, f"기존 프로젝트 채널 {permalink_channel(row['channel'])}에서 새 회의 스레드를 열어 주세요.")
                 else:
                     self.notice(db, event, f"프로젝트 {project}의 기존 승인과 연결 상태를 사용합니다.")
                 return
             if db.execute("SELECT 1 FROM lead_projects WHERE team=? AND (name=? OR channel=?)",
                           (self.scope["team_id"], data["name"], data["existing"])).fetchone():
                 raise MeetingInput("이미 다른 프로젝트에 연결된 채널입니다. 채널을 확인해 주세요.")
-            data.update(owner=user, approval=token, hub_thread=thread, attempt=1,
+            data.update(owner=user, approval=proposal_id, hub_thread=thread, attempt=1,
                         approval_url=permalink(event["channel"], event["ts"]))
             db.execute("INSERT INTO lead_projects(project,team,name,phase,body) VALUES(?,?,?,'approved',?)",
                        (project, self.scope["team_id"], data["name"], encode(data)))
@@ -442,7 +641,8 @@ class Meetings:
     def review(self):
         with self.state.db() as db:
             rows = db.execute("""SELECT body FROM lead_meetings
-                WHERE json_extract(body,'$.stage') IN ('agenda','roles','followup','review') ORDER BY rowid""").fetchall()
+                WHERE json_extract(body,'$.stage') IN ('agenda','roles','followup','review','revised_material')
+                ORDER BY rowid""").fetchall()
         for row in rows:
             meeting = json.loads(row["body"])
             if self.progress(meeting):
@@ -454,6 +654,11 @@ class Meetings:
         if not project or project["phase"] not in {"ready", "partial"}:
             return False
         stage = meeting["stage"]
+        if stage == "revised_material":
+            if self.check_material(meeting):
+                with self.state.db() as db:
+                    self.question(db, meeting, {})
+            return True
         if stage == "review":
             if not self.check_material(meeting):
                 return True
@@ -537,6 +742,9 @@ class Meetings:
             result = meeting["results"].get(role)
             line = f"• {role} · {clean.get(item['state'], item['state'])}"
             if result:
+                version = result.get("pre_read_version")
+                if version and source and version != source["version"]:
+                    line += f" · 이전 회신 자료 {version}"
                 line += f" · {result['conclusion']} · {result['link']}"
             lines.append(line)
         recommendation = review.get("recommendation")
@@ -622,13 +830,32 @@ class Meetings:
             if ((action == "재개" and (value or meeting["stage"] != "deferred"))
                     or (action == "수정" and not is_text(value, 750))):
                 raise MeetingInput("보류 안건은 재개 <질문 ID>, 질문 변경은 수정 <질문 ID> <새 질문>을 사용해 주세요.")
+            if meeting["stage"] in {"revised_material", "material_pending"}:
+                raise MeetingInput("사전 자료를 확인 중입니다. 필요한 경우 같은 스레드에서 자료 재확인을 보내 주세요.")
+            source = None
             if action == "수정":
-                revised = value.split("\n선택지:", 1)
-                if len(revised) == 2:
-                    meeting["options"] = options_for(revised[1])
-                meeting["decision"] = revised[0]
+                if "\n사전자료:" in value:
+                    topic, revisions = fields(value, ("선택지", "사전자료"))
+                    source = pre_read_spec(revisions["사전자료"])
+                    previous = meeting.get("pre_read")
+                    if (not previous or source["page_id"] != previous["page_id"]
+                            or source["version"] == previous["version"]):
+                        raise MeetingInput("같은 Notion 페이지의 새 자료 버전을 지정해 주세요.")
+                    choices = revisions.get("선택지")
+                else:
+                    topic, separator, value_choices = value.partition("\n선택지:")
+                    choices = value_choices if separator else None
+                if choices is not None:
+                    meeting["options"] = options_for(choices)
+                meeting["decision"] = topic
             meeting["round"] += 1
-            self.question(db, meeting, {})
+            if source:
+                meeting.update(pre_read=source, stage="revised_material")
+                meeting.pop("pre_read_hash", None)
+                meeting.pop("pre_read_text", None)
+                self.save(db, meeting)
+            else:
+                self.question(db, meeting, {})
             return
         if meeting["stage"] != "decision":
             raise MeetingInput("이미 기록된 질문입니다. 범위를 변경할 때는 수정 <질문 ID> <새 질문>을 보내 주세요.")
@@ -695,7 +922,10 @@ class Meetings:
         details = json.loads(row["metadata"]) if row["metadata"] else None
         if row["state"] == "unknown":
             try:
-                matches_found = [event["ts"] for event in self.lookup_thread(row["channel"], row["thread"])
+                history = (self.lookup_thread(row["channel"], row["thread"]) if row["thread"] else
+                           self.channels.pages(self.client.conversations_history, "messages", channel=row["channel"],
+                                               oldest=details["event_payload"]["approval_ts"], include_all_metadata=True))
+                matches_found = [event["ts"] for event in history
                                  if event.get("bot_id") == self.scope["bot_id"] and event.get("metadata") == details]
             except Exception:
                 matches_found = []
@@ -708,7 +938,7 @@ class Meetings:
             if row["channel"] != self.scope["channel_id"] and not self.delivery_scope(row, details):
                 self.state.delivery_result(row, "rejected", error="membership_changed")
                 return True
-            reply = self.client.chat_postMessage(channel=row["channel"], thread_ts=row["thread"],
+            reply = self.client.chat_postMessage(channel=row["channel"], thread_ts=row["thread"] or None,
                                                  metadata=details, unfurl_links=False, unfurl_media=False,
                                                  **slack_reply(row["text"]))
         except Exception as error:

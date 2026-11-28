@@ -9,6 +9,7 @@ from slack_sdk.errors import SlackApiError
 from Agent.Project_Coach.storage import encode
 
 from .meeting_protocol import CHANNEL, KEY, ROLE_NAMES, USER
+from .meeting_store import MeetingStore
 
 
 GROUPS_WRITE = "groups:write"
@@ -80,6 +81,13 @@ class ProjectChannels:
     def members(self, channel):
         return set(self.pages(self.client.conversations_members, "members", channel=channel))
 
+    @staticmethod
+    def open_conversation(db, project, channel, body, approval):
+        text = (f"{body['title']} 회의\n목표 · {body['goal']}\n이번 범위 · {body['bounds']}\n"
+                f"{body['opening']}\n이 스레드에서 의견을 나눌 역할을 @멘션해 주세요.")
+        MeetingStore.queue(db, f"kickoff-{approval}", channel, "", text, "lead_project_conversation_v1",
+                           {"project_id": project, "approval_ts": approval[2:-6] + "." + approval[-6:]})
+
     def save(self, project, phase, body, channel=None, notice=None):
         with self.store.db() as db:
             if channel and db.execute("SELECT 1 FROM lead_projects WHERE channel=? AND project<>?",
@@ -87,11 +95,13 @@ class ProjectChannels:
                 phase, channel, notice = "review", None, "이 채널 ID는 이미 다른 프로젝트에 연결돼 있습니다."
             db.execute("""UPDATE lead_projects SET phase=?,body=?,channel=COALESCE(?,channel)
                 WHERE project=?""", (phase, encode(body), channel, project))
+            if phase == "ready" and channel and body.get("conversational"):
+                self.open_conversation(db, project, channel, body, body["approval"])
             if notice:
                 body["attempt"] = body.get("attempt", 1)
                 self.store.queue(db, f"project-{body['approval']}-{body['attempt']}-{phase}",
                                  self.scope["channel_id"], body["hub_thread"],
-                                 f"프로젝트 {project}\n{notice}")
+                                 f"{body.get('title') or project}\n{notice}")
 
     def process(self):
         with self.store.db() as db:
@@ -204,7 +214,15 @@ class ProjectChannels:
         if linked["channel"] != channel:
             return
         invite_errors = {}
-        for user in sorted(expected - members):
+        remaining = sorted(expected - members)
+        if len(remaining) > 1:
+            try:
+                self.client.conversations_invite(channel=channel, users=",".join(remaining))
+                remaining = []
+            except Exception:
+                # An error may arrive after Slack admitted part of the roster.
+                remaining = sorted(set(remaining) - self.members(channel))
+        for user in remaining:
             try:
                 self.client.conversations_invite(channel=channel, users=user)
             except Exception as error:
@@ -227,7 +245,8 @@ class ProjectChannels:
                  f"확인된 사용자 {len(body['active_users'])}명. 확인된 봇 {', '.join(body['verified']) or 'Project_Lead'}."]
         lines.extend(f"• {name} · {reason}" for name, reason in waiting.items())
         if waiting:
-            lines.append(f"필요한 조치 후 프로젝트 재시도 {project} 로 이어갑니다.")
+            lines.append("해결 후 이 스레드에 ‘남은 초대 다시 해줘’라고 말씀해 주세요." if body.get("conversational") else
+                         f"필요한 조치 후 프로젝트 재시도 {project} 로 이어갑니다.")
         phase = ("review" if body["owner"] not in members else ("partial" if waiting else "ready"))
         if phase == "review":
             lines[0] = f"비공개 채널 {permalink_channel(channel)}을 찾았습니다. 프로젝트 승인자의 멤버십을 확인해 주세요."
