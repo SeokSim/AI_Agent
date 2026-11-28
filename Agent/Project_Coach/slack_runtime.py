@@ -178,6 +178,11 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
 
     if listening:
         service.store.bind(service.scope)
+    releases = None
+    if listening and role == "Project_Lead":
+        from Agent.Project_Lead.release_queue import ReleaseQueue
+
+        releases = ReleaseQueue(runtime / "releases.sqlite3")
     workspace = WorkspaceTools(role, runtime, service.client, service.scope) if listening else None
     mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable) if listening else None
     socket, hello, valid = socket_client(service.client, app_token, service.scope)
@@ -188,7 +193,8 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
             if request.type == "events_api":
                 if not valid.is_set() or not listening:
                     return
-                if (not workspace.accept(request.payload)
+                if (not (releases and releases.accept(request.payload, service.scope))
+                        and not workspace.accept(request.payload)
                         and not (meeting_receiver and meeting_receiver.receive(request.payload))
                         and not mentions.accept(request.payload)):
                     service.receive(request.payload)
@@ -208,10 +214,13 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
         LOG.info("Socket Mode 연결 완료 (%s)", encode(service.scope))
         send_after = 0
         while not (runtime / "stop").exists():
-            if time.monotonic() >= send_after and service.post_next(time.time()):
+            if time.monotonic() >= send_after and (
+                (releases and releases.deliver(service.client, service.scope, time.time())) or service.post_next(time.time())
+            ):
                 send_after = time.monotonic() + 1.05
                 continue
-            if (not workspace.process_next() and not (meeting_receiver and meeting_receiver.process_next())
+            if (not (releases and releases.dispatch(service.scope))
+                    and not workspace.process_next() and not (meeting_receiver and meeting_receiver.process_next())
                     and not mentions.process_next() and not service.process_next()):
                 wake.wait(0.4)
                 wake.clear()
