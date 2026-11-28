@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from Agent.Position_Analyst.codex_model import valid_answer
 from Agent.Position_Analyst.slack_runtime import Service
 from Agent.Position_Analyst.storage import Store
-from Agent.Position_Analyst.tests.test_slack_runtime import FOLLOWUP, ROOT, SCOPE, MockSlack, event
+from Agent.Position_Analyst.tests.test_slack_runtime import FOLLOWUP, ROOT, SCOPE, MockSlack, event, message_url
 
 
 class ProjectComparisonTests(unittest.TestCase):
@@ -33,5 +33,6 @@ class ProjectComparisonTests(unittest.TestCase):
         _, _, history, cases = model.analyze.call_args.args
         self.assertEqual(history[-1]["answer"], original)
         self.assertEqual(cases, [])
-        self.assertEqual(slack.posts[-1]["text"], changed["project_reply"])
+        self.assertEqual(slack.posts[-1]["text"],
+                         f"{changed['project_reply']}\n\n<{message_url(FOLLOWUP)}|Slack 요청 메시지>")
         self.assertEqual(slack.posts[-1]["thread_ts"], ROOT)
