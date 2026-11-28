@@ -33,6 +33,20 @@ def compact(value):
     return re.sub(r"[\W_]+", "", value.casefold())
 
 
+def include_local_folders(root, index):
+    result = dict(index)
+    base = root / "Project"
+    if not base.is_dir() or is_reparse(base):
+        return result
+    known = {item.get("folder", "").replace("\\", "/").casefold() for item in index.values()}
+    for folder in sorted(base.iterdir()):
+        relative = "Project/" + folder.name
+        if folder.is_dir() and not is_reparse(folder) and relative.casefold() not in known:
+            key = "folder-" + digest(relative.casefold())[:14]
+            result[key] = {"id": key, "name": folder.name, "folder": relative}
+    return result
+
+
 def resolve_reference(reference, files, user_messages, root):
     reference = reference.strip()
     path = files.get(reference)
@@ -69,14 +83,7 @@ class Manager:
                 self.store.cache(self.sheets.index())
             except Exception as error:
                 LOG.info("Sheets 색인 오프라인 (%s)", type(error).__name__)
-        result = self.store.index()
-        known = {item.get("folder", "").replace("\\", "/").casefold() for item in result.values()}
-        for folder in sorted((self.root / "Project").iterdir()):
-            relative = "Project/" + folder.name
-            if folder.is_dir() and not is_reparse(folder) and relative.casefold() not in known:
-                key = "folder-" + digest(relative.casefold())[:14]
-                result[key] = {"id": key, "name": folder.name, "folder": relative}
-        return result
+        return include_local_folders(self.root, self.store.index())
 
     def process(self, event, notify=None):
         if event["reply"] is not None:

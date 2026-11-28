@@ -1,5 +1,4 @@
 import re
-import tomllib
 from typing import TypedDict
 from uuid import UUID
 
@@ -8,8 +7,8 @@ from mcp.types import ToolAnnotations
 
 from codex_model import ModelError
 from evidence import SECTIONS
-from main import HERE, ROOT, RUNTIME, application, desktop_turn, load_google_path
-from manager import Manager, compact
+from main import HERE, ROOT, RUNTIME, application, desktop_turn, load_google_path, read_settings
+from manager import compact, include_local_folders
 from sheets import Sheets
 from storage import Store, describe_request_status
 
@@ -27,13 +26,13 @@ class RequestResult(TypedDict):
 def project_manager_info() -> dict:
     """Read the Project_Manager display name, archive fields, and operating instructions."""
     return {"name": "project_manager", "display_name": "Project_Manager", "archive_fields": list(SECTIONS),
-            "instructions": (HERE / "OPERATIONS.md").read_text(encoding="utf-8")}
+            "instructions": (HERE / "OPERATIONS.md").read_text(encoding="utf-8-sig")}
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
 def project_manager_status(target: str = "") -> dict:
     """Read indexed status by an optional project ID or name. A blank target lists projects."""
-    settings = tomllib.loads((HERE / "settings.toml").read_text(encoding="utf-8"))
+    settings = read_settings(HERE)
     listing = {}
     try:
         load_google_path()
@@ -42,14 +41,8 @@ def project_manager_status(target: str = "") -> dict:
         pass
     if (RUNTIME / "state.sqlite3").exists():
         store = Store(RUNTIME / "state.sqlite3", initialize=False)
-        context = Manager(ROOT, store, None, None)
-        index = {**context.candidates(), **listing, **store.unpublished()}
-        registered = {item.get("folder", "").replace("\\", "/").casefold() for key, item in index.items()
-                      if not key.startswith("folder-")}
-        index = {key: item for key, item in index.items()
-                 if not key.startswith("folder-") or item["folder"].casefold() not in registered}
-    else:
-        index = listing
+        listing = {**store.index(), **listing, **store.unpublished()}
+    index = include_local_folders(ROOT, listing)
     if not target:
         records = list(index.values())
     elif target.upper() in index:
@@ -75,7 +68,7 @@ def project_manager_request_status(session_id: str = "", slack_thread_ts: str = 
         except ValueError:
             return {"found": False, "reply": "PM 세션 ID의 형식을 확인해 주세요."}
     elif re.fullmatch(r"[0-9]+\.[0-9]{6}", slack_thread_ts):
-        settings = tomllib.loads((HERE / "settings.toml").read_text(encoding="utf-8"))["slack"]
+        settings = read_settings(HERE)["slack"]
         session = f"slack:{settings['team_id']}:{settings['channel_id']}:{slack_thread_ts}"
     else:
         return {"found": False, "reply": "Slack 스레드 식별자의 형식을 확인해 주세요."}

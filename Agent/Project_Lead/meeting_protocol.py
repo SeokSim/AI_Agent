@@ -1,0 +1,181 @@
+"""Slack messages and explicit approval commands for Project_Lead meetings."""
+
+import re
+from urllib.parse import urlsplit
+from uuid import UUID
+
+
+ROLE_NAMES = frozenset({
+    "Agent_Builder", "Application_Writer", "Policy_Manager", "Position_Analyst",
+    "Project_Coach", "Project_Manager", "Records_Coordinator",
+})
+ROLE_BRIEFS = {
+    "Agent_Builder": ("어떤 구현 방식으로 범위를 충족할 수 있나요?", "구현 선택지·선행 조건·완료 기준"),
+    "Application_Writer": ("문안에 반영할 근거와 수정 범위는 무엇인가요?", "문안 범위·표현 근거·검토 항목"),
+    "Policy_Manager": ("어떤 공통 기준과 승인 또는 예외가 필요한가요?", "권고 기준·예외·검증 방법"),
+    "Position_Analyst": ("포지션 요건과 경험 근거에서 준비 우선순위는 무엇인가요?", "요건별 근거·공백·준비 순서"),
+    "Project_Coach": ("주어진 시간에 수행할 가장 작은 과제는 무엇인가요?", "실행 단계·시간·완료 기준"),
+    "Project_Manager": ("어떤 프로젝트 사실과 자료를 근거로 사용할 수 있나요?", "확인 사실·원본 위치·미확인 사항"),
+}
+KEY = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+TS = r"[0-9]{9,16}\.[0-9]{6}"
+USER = r"[UW][A-Z0-9]+"
+CHANNEL = r"[CG][A-Z0-9]+"
+ROLE_REQUEST = "lead_meeting_role_request_v1"
+ROLE_REPLY = "lead_meeting_role_reply_v1"
+QUESTION = "records_meeting_question_v1"
+RECORD_REQUEST = "lead_meeting_record_request_v1"
+RECORD_REPLY = "lead_meeting_record_reply_v1"
+BOT_EVENTS = frozenset({ROLE_REPLY, RECORD_REPLY})
+
+
+class MeetingInput(ValueError):
+    pass
+
+
+def is_text(value, limit=1500):
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit
+
+
+def permalink(channel, ts):
+    return f"https://app.slack.com/archives/{channel}/p{ts.replace('.', '')}"
+
+
+def meta(kind, **payload):
+    return {"event_type": kind, "event_payload": payload}
+
+
+def metadata(event):
+    item = event.get("metadata")
+    if not isinstance(item, dict) or not isinstance(item.get("event_payload"), dict):
+        return None, {}
+    return item.get("event_type"), item["event_payload"]
+
+
+def options_for(text):
+    parts = [part.strip() for part in text.split("|")]
+    if not 2 <= len(parts) <= 5 or len(set(parts)) != len(parts) or not all(is_text(x, 180) for x in parts):
+        raise MeetingInput("선택지는 서로 다른 항목 2~5개를 |로 구분해 주세요.")
+    return {chr(ord("A") + i): value for i, value in enumerate(parts)}
+
+
+def fields(text, allowed, repeated=()):
+    lines = text.splitlines()
+    result = {key: [] for key in repeated}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        key, sep, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if not sep or key not in allowed or not is_text(value):
+            raise MeetingInput(f"한 줄에 항목 하나를 입력해 주세요. 항목은 {', '.join(allowed)}입니다.")
+        if key in repeated:
+            result[key].append(value)
+        elif key in result:
+            raise MeetingInput(f"{key} 항목은 한 번만 입력해 주세요.")
+        else:
+            result[key] = value
+    return lines[0].strip(), result
+
+
+def words(text):
+    values = re.split(r"[\s,]+", text.strip()) if text.strip() else []
+    return list(dict.fromkeys(values))
+
+
+def roles_for(value):
+    roles = words(value)
+    if any(role not in ROLE_NAMES for role in roles):
+        raise MeetingInput("역할은 등록된 영문 역할명으로 입력해 주세요.")
+    return roles
+
+
+def project_proposal(text, owner):
+    head, data = fields(text, ("목적", "범위", "역할", "사용자", "기존채널"))
+    match = re.fullmatch(rf"프로젝트 제안\s+({KEY})\s+([a-z0-9][a-z0-9_-]{{0,79}})", head)
+    if not match or not all(data.get(key) for key in ("목적", "범위")):
+        raise MeetingInput("프로젝트 제안 <프로젝트 ID> <채널명>과 목적·범위를 입력해 주세요.")
+    project, name = match.groups()
+    users = list(dict.fromkeys([owner, *words(data.get("사용자", ""))]))
+    if len(users) > 10 or any(not re.fullmatch(USER, user) for user in users):
+        raise MeetingInput("초대 사용자는 Slack 멤버 ID로 지정해 주세요.")
+    channel = data.get("기존채널")
+    if channel and not re.fullmatch(CHANNEL, channel):
+        raise MeetingInput("기존채널에는 Slack 채널 ID를 입력해 주세요.")
+    return {"project": project, "name": name, "goal": data["목적"], "bounds": data["범위"],
+            "roles": roles_for(data.get("역할", "")), "users": users, "existing": channel}
+
+
+def agenda_spec(text, approved, source):
+    head, data = fields(text, ("목표", "결정", "역할", "제약", "자료", "사전자료", "선택지", "질문"), ("질문",))
+    title = head.removeprefix("회의 ").strip()
+    if not is_text(title, 140) or not all(data.get(x) for x in ("목표", "결정")):
+        raise MeetingInput("회의 <안건 제목>으로 시작하고 목표와 결정 항목을 입력해 주세요.")
+    roles = roles_for(data.get("역할", ""))
+    if "Records_Coordinator" in roles or any(role not in approved for role in roles):
+        raise MeetingInput("검토 역할에는 이 프로젝트에서 승인한 참여 에이전트만 지정해 주세요.")
+    constraints = data.get("제약", "별도 제약 없음")
+    pre_read = pre_read_spec(data["사전자료"]) if "사전자료" in data else None
+    tasks = {}
+    for line in data["질문"]:
+        values = [item.strip() for item in line.split("|")]
+        if len(values) not in (5, 6) or not all(is_text(value, 500) for value in values[:5]):
+            raise MeetingInput("질문: 역할 | 질문 | 자료 위치 | 제약 | 기대 답변 | 선행 역할 순으로 입력해 주세요.")
+        role, question, sources, limits, expected = values[:5]
+        dependencies = roles_for(values[5]) if len(values) == 6 else []
+        if role not in roles or role in tasks or any(x not in roles or x == role for x in dependencies):
+            raise MeetingInput("질문에는 선택한 역할과 중복·순환 없는 선행 역할만 지정해 주세요.")
+        tasks[role] = {"question": question, "sources": sources, "constraints": limits,
+                       "expected": expected, "depends": dependencies}
+    for role in roles:
+        if role not in tasks:
+            question, expected = ROLE_BRIEFS[role]
+            default_source = pre_read["url"] if pre_read else source
+            tasks[role] = {"question": question, "sources": data.get("자료", default_source)[:500],
+                           "constraints": constraints[:500], "expected": expected, "depends": []}
+    seen = set()
+    while len(seen) < len(tasks):
+        ready = {r for r, v in tasks.items() if r not in seen and set(v["depends"]) <= seen}
+        if not ready:
+            raise MeetingInput("서로 기다리는 역할의 선행 조건을 수정해 주세요.")
+        seen.update(ready)
+    return {"title": title, "goal": data["목표"], "decision": data["결정"], "constraints": constraints,
+            "pre_read": pre_read,
+            "tasks": tasks, "options": options_for(data.get("선택지", "제안한 범위로 진행 | 범위를 줄여 진행 | 보류"))}
+
+
+def role_result(data):
+    keys = ("conclusion", "evidence", "disagreement", "impact")
+    if not all(is_text(data.get(key), 1500) for key in keys):
+        return None
+    return {key: data[key] for key in keys}
+
+
+def notion_url(value):
+    if not is_text(value, 1500):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname or ""
+        return (url.scheme == "https" and not url.username and not url.password
+                and url.port in (None, 443)
+                and (host in {"notion.so", "www.notion.so", "app.notion.com", "notion.site"}
+                     or host.endswith(".notion.site"))
+                and len(url.path.strip("/")) > 0)
+    except ValueError:
+        return False
+
+
+def pre_read_spec(value):
+    link, separator, version = value.rpartition(" | ")
+    link = link.strip().removeprefix("<").removesuffix(">").split("|", 1)[0]
+    version = version.strip()
+    message = "사전자료: <Notion 페이지 링크> | <자료 버전> 형식으로 입력해 주세요."
+    if not separator or not notion_url(link) or not re.fullmatch(KEY, version):
+        raise MeetingInput(message)
+    last = urlsplit(link).path.rstrip("/").rsplit("/", 1)[-1]
+    found = re.search(r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$", last, re.I)
+    if not found:
+        raise MeetingInput(message)
+    page_id = str(UUID(found[0]))
+    return {"page_id": page_id, "url": f"https://app.notion.com/p/{page_id.replace('-', '')}", "version": version}

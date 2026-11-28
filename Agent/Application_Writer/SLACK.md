@@ -4,10 +4,10 @@
 
 ## 최초 설치와 자격 증명
 
-1. 전용 앱 ID와 비공개 채널 ID를 로컬 `settings.toml`과 대조한다. **App Manifest**에서 앱과 봇 이름을 확인한다. 앱이 없을 때는 **Your Apps → Create New App → Paste a manifest**로 생성하고 설정의 앱 ID를 갱신한다. [매니페스트](slack-manifest.json) · [설정 예시](settings.example.toml)
-2. **Install App → Install to Workspace → 허용**을 선택한다. **Request to Install**이 표시되면 관리자 승인을 받은 뒤 이어서 진행한다.
-3. `#application-writer`에서 **채널 이름 → Integrations → Add apps → Application_Writer**를 선택한다.
-4. **OAuth & Permissions → Bot User OAuth Token**의 `xoxb-` 값을 복사한다. **Basic Information → App-Level Tokens → Generate Token and Scopes**에서 이름과 `connections:write`를 지정해 `xapp-` 값을 발급한다. 아래 Windows PowerShell 명령의 숨김 프롬프트에 두 값을 순서대로 입력한다. [Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/)
+1. 워크스페이스·전용 앱·비공개 채널·지정 사용자 ID를 로컬 `settings.toml`과 대조하고 앱과 봇의 이름을 확인한다. 기존 앱과 설치를 우선 사용한다. 사용자가 새 전용 앱 설치를 요청했고 동일 앱이 없으면 공용 신규 설치 기준을 확인한다. [매니페스트](slack-manifest.json) · [설정 예시](settings.example.toml) · [신규 Slack 앱 기준](../../파일_운영기준.md#신규-slack-앱의-첫-설치와-토큰-등록)
+2. 미설치 앱은 **Install App → Install to Workspace → 허용**을 선택한다. **Request to Install**이 표시되면 관리자 승인 후 재개한다.
+3. 봇 초대가 필요한 경우 `#application-writer`에서 **채널 이름 → Integrations → Add apps → Application_Writer**를 선택한다.
+4. Windows 자격 증명 등록이나 복구가 필요하면 **OAuth & Permissions → Bot User OAuth Token**의 `xoxb-`와 **Basic Information → App-Level Tokens**의 `xapp-`를 준비한다. 앱 수준 토큰을 새로 발급할 때는 **Generate Token and Scopes**에서 `connections:write`를 선택한다. 아래 숨김 프롬프트에 두 값을 순서대로 입력한다. [Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/)
 
 ```powershell
 Set-Location 'C:\path\to\AI_Agent'
@@ -31,8 +31,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Agent\Application_Writ
 - `Check`는 봇이 정지된 상태에서 실제 봇 사용자 ID, 전용 앱 ID, 지정 사용자의 비공개 채널 멤버십, 앱 수준 토큰의 Socket Mode 연결과 Codex 로그인을 확인한다. 출력의 `bot_user_id`가 검증된 Slack 봇 사용자 ID다. [Slack auth.test](https://docs.slack.dev/reference/methods/auth.test/) · [Slack bots.info](https://docs.slack.dev/reference/methods/bots.info/)
 - `Start`는 숨겨진 Windows 프로세스를 실행한다. `.runtime/application_writer.log`에서 **Socket Mode 준비 완료**를 확인한다. `Status`는 실행 PID, 요청 및 전송 대기 건수와 확인이 필요한 Slack 답글 번호를 표시한다.
 - `Stop`은 처리 중인 작성이나 전송을 마치고 종료하도록 신호를 보낸다. `Restart`는 종료한 뒤 다시 실행하며 `.runtime/state.sqlite3`의 지원 건과 버전을 사용한다. SQLite에는 지원서 텍스트와 대화 이력이 저장된다.
-- Slack의 최상위 메시지마다 새 지원 건을 시작한다. 같은 메시지의 스레드에 멘션 없이 답글을 달면 같은 지원 건과 초안에 적용한다. 공고와 첨부에서 필요한 문구는 메시지 본문에 붙여넣는다. 제출용 본문은 일반 텍스트로 표시되며, 긴 답변은 같은 스레드의 연속 답글로 전달된다.
+- 일반 작성 요청은 최상위 메시지마다 새 지원 건을 시작한다. 같은 스레드에 멘션 없이 답글을 달면 같은 지원 건의 초안에 적용한다. 공유가 허용된 공고·첨부의 필요한 문구를 작성 요청과 함께 제공한다. 전용 스레드에서 직접 요청한 초안과 첨삭은 허용된 범위에서 일반 텍스트로 전달하며, 긴 답변은 같은 스레드에서 나눠 보낸다.
 - 전송 응답을 잃으면 Slack 스레드에서 동일한 전송 식별자를 찾는다. 확인이 안 되면 상태를 `unknown`으로 유지한다. Slack에서 해당 답글을 확인한 뒤 중지 상태에서 `manage.ps1 -Action Resolve -OutboxId <번호> -SlackTs <초.마이크로초>`로 확인 처리한다. Slack에서 해당 답글이 발송되지 않은 사실을 확인했거나 거절 원인을 해결했으면 `manage.ps1 -Action Resolve -OutboxId <번호> -Absent`로 전송을 다시 대기시킨다.
+
+## 공용 문서 도구
+
+첨부와 연결 문서는 `자료 읽기`, `도구 읽기`, `도구 쓰기`의 해당 경로를 사용한다. Notion 기존 문서를 수정할 때는 현재 `도구 쓰기` 요청에 회사·직무·문항, 기준 링크와 버전, 사용자가 승인한 수정 범위를 함께 적는다. 결과를 공유하는 범위도 요청에 지정한다. 원문을 Notion에만 보관하는 경우에는 Slack에서 공유가 허용된 링크와 대상 버전, 검토할 범위를 전달한다. 공용 도구의 요청과 응답은 로컬 작업 이력에 저장된다. [공용 문서 도구와 승인](../Common/WORKSPACE_TOOLS.md) · [작성·공유 범위](OPERATIONS.md#지원-건과-수정-이력)
 
 ## 실제 Slack 검증 순서
 
@@ -47,21 +51,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Agent\Application_Writ
 
 ## 검증 기록
 
-2026-11-27 KST에 가상 채용 자료와 테스트용 경험으로 확인했다.
-
-| 구분 | 확인한 결과 |
-| --- | --- |
-| 실제 Codex 데스크톱 | 새 채팅 「지원서 작성·첨삭 에이전트 실제 호출 검증」에서 등록된 `application_writer`를 호출해 인계문과 문항으로 작성했다. 고객운영 기획 본문은 접수 기준을, 운영 데이터 분석 본문은 시험 데이터 분류를 앞에 배치했다. Python 실측은 공백·줄바꿈 포함 158자와 150자로 두 본문 모두 150~230자 제한을 충족했다. 한 문장 첨삭에서 앞뒤 문장의 문자열 일치를 확인했다. |
-| 실제 Codex CLI | Slack 워커와 같은 구조화 작성 경로로 팀 접수 120건만 주고 실행했다. 55자 본문에서 팀 전체를 행동의 주어로 밝혔고, 검토 메모에서 개인 역할을 확인했다. |
-| 로컬 모의 | 자동 테스트 8건을 통과했다. 스레드 격리, 멘션 없는 문단 수정, SQLite 재열기와 버전 복원, 이벤트 재전달 중복 제거, Slack 발송 응답 유실 후 조회, 전송 불명 상태, 긴 본문의 마지막 문장 보존, 글자·바이트 계산을 확인했다. |
-| Windows 자격 증명 저장 | Windows PowerShell에서 가상 값으로 숨김 프롬프트 두 개, 같은 사용자 DPAPI 저장·읽기, Enter 입력 후 기존 값 유지를 확인했다. |
-| 실제 Slack 앱 이름 | 기존 앱과 봇의 표시 이름을 `Application_Writer`로 저장하고 두 이름을 확인했다. |
-| 실제 Slack 설치·채널 | 워크스페이스 설치를 확인했다. 전용 봇을 비공개 채널에 추가하고, 멤버를 다시 조회해 지정 사용자와 봇을 확인했다. 전용 토큰 두 개를 PowerShell에 입력하는 단계다. |
-| 실제 연결과 왕복 | 전용 토큰 두 개는 등록 대기다. `Check`에서 실제 봇 ID·비공개 채널 멤버십·Socket Mode를 확인한 뒤 지정 사용자가 작성·후속 첨삭·스레드 격리·재시작을 시험한다. |
-
-로컬 모의 테스트는 작업공간 루트에서 실행한다.
-
-```powershell
-$env:PYTHONPATH = (Resolve-Path .\Agent\Application_Writer).Path
-& .\Agent\Application_Writer\.venv\Scripts\python.exe -m unittest discover -s Agent/Application_Writer/tests -v
-```
+확인 환경과 관찰 결과는 [VERIFICATION.md](VERIFICATION.md)에 기록한다.

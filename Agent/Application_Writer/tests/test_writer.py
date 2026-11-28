@@ -1,12 +1,14 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from count_text import measure
-from slack_bot import METADATA, accept, delivery_key, reconcile, send
-from store import Store
-from writer import Codex, Writer, chunks
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from Agent.Application_Writer.count_text import measure
+from Agent.Application_Writer.slack_runtime import METADATA, accept, delivery_key, reconcile, send
+from Agent.Application_Writer.storage import Store
+from Agent.Application_Writer.writer import Codex, Writer, chunks
 
 
 SCOPE = {"team_id": "TTEST", "app_id": "ATEST", "channel_id": "CTEST", "user_id": "UTEST",
@@ -118,10 +120,42 @@ class WriterTest(unittest.TestCase):
         self.assertEqual([doc["body"] for doc in self.store.context(followup)["documents"]],
                          ["기획 경험", "분석 경험"])
 
+    def test_partial_edit_uses_the_explicit_historical_body_and_limits(self):
+        original = "이전 도입. 수정 대상. 이전 결론."
+        first = self.accept(1, "초안을 써 줘.")
+        limit = {"minimum": -1, "maximum": 50, "unit": "characters", "whitespace": "include", "encoding": ""}
+        self.run_request(first, output(change(body=original, limit_mode="set", limit=limit)))
+        first_doc = self.store.context(first)["documents"][0]
+        version_id = first_doc["revision_ids_latest_first"][0]
+        followup = self.accept(2, "최신 초안을 새로 써 줘.", first["thread"])
+        self.run_request(followup, output(change(document_id=first_doc["id"],
+                                                 body="최신 도입. 수정 대상. 최신 결론.", limit_mode="clear")))
+        edit = self.accept(3, f"버전 {version_id}에서 수정 대상만 고쳐 줘.", first["thread"])
+        self.run_request(edit, output(change(mode="replace", document_id=first_doc["id"], revision_id=version_id,
+                                             target="수정 대상.", replacement="바꾼 문장.")))
+        current = self.store.context(edit)["documents"][0]
+        self.assertEqual(current["body"], "이전 도입. 바꾼 문장. 이전 결론.")
+        self.assertEqual(current["limits"], limit)
+
+    def test_partial_edit_rejects_a_different_documents_revision(self):
+        first = self.accept(1, "기획과 분석 두 초안을 써 줘.")
+        analysis = {**change()["case"], "role": "분석"}
+        self.run_request(first, output(change(body="기획 초안."), change(case=analysis, body="분석 초안.")))
+        planning, analytics = self.store.context(first)["documents"]
+        followup = self.accept(2, "기획 초안을 편집해 줘.", first["thread"])
+        invalid_edit = change(mode="replace", document_id=planning["id"],
+                              revision_id=analytics["revision_ids_latest_first"][0],
+                              target="분석 초안.", replacement="새 초안.")
+        model = self.run_request(followup, output(invalid_edit), output(memo="기획 기준 버전을 확인해 주세요."))
+        self.assertIn("기준 버전", model.calls[1]["validation_error"])
+        self.assertEqual(self.store.context(followup)["documents"], [planning, analytics])
+
     def test_events_are_filtered_and_two_forms_of_replay_collapse(self):
         self.assertFalse(accept(self.store, SCOPE, event(1, "다른 채널", channel="COTHER")))
         self.assertFalse(accept(self.store, SCOPE, event(1, "다른 사람", user="UOTHER")))
         self.assertFalse(accept(self.store, SCOPE, event(1, "봇", bot_id="BBOT")))
+        self.assertFalse(accept(self.store, SCOPE, event(1, "앱", app_id="AOTHER")))
+        self.assertFalse(accept(self.store, SCOPE, event(1, "숨김 메시지", hidden=True)))
         self.assertFalse(accept(self.store, SCOPE, {**event(1, "다른 앱"), "api_app_id": "AOTHER"}))
         first = event(1, "<@UBOT> 가 &amp; 나")
         self.assertTrue(accept(self.store, SCOPE, first))

@@ -7,10 +7,16 @@
     "bot_user": { "display_name": "Project_Manager", "always_online": false }
   },
   "oauth_config": {
-    "scopes": { "bot": ["chat:write", "groups:history", "groups:read"] }
+    "scopes": { "bot": ["chat:write", "groups:history", "groups:read", "files:read", "metadata.message:read", "reactions:read", "reactions:write", "app_mentions:read", "files:write"] }
   },
   "settings": {
-    "event_subscriptions": { "bot_events": ["message.groups"] },
+    "event_subscriptions": {
+      "bot_events": ["message.groups", "message_metadata_posted", "reaction_added", "app_mention"],
+      "metadata_subscriptions": [
+        { "app_id": "A0000000006", "event_type": "lead_meeting_role_request_v1" },
+        { "app_id": "A0000000008", "event_type": "records_receipt_v1" }
+      ]
+    },
     "socket_mode_enabled": true,
     "org_deploy_enabled": false,
     "token_rotation_enabled": false

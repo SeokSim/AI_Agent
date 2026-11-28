@@ -12,8 +12,11 @@ if ($Action -eq 'Check') { $Action = 'doctor' }
 $Runtime = Join-Path $PSScriptRoot '.runtime'
 $Venv = Join-Path $PSScriptRoot '.venv'
 $Python = Join-Path $Venv 'Scripts/python.exe'
-$Main = Join-Path $PSScriptRoot 'coach_slack.py'
+$Main = Join-Path $PSScriptRoot 'main.py'
+$LegacyMain = Join-Path $PSScriptRoot 'coach_slack.py'
 $Settings = Join-Path $Runtime 'settings.json'
+$CanonicalSettings = Join-Path $PSScriptRoot 'settings.toml'
+$SettingsTool = Join-Path $PSScriptRoot '../Common/slack_settings.py'
 $TokenFile = Join-Path $Runtime 'tokens.dpapi.json'
 $PidFile = Join-Path $Runtime 'serve.pid'
 $StopFile = Join-Path $Runtime 'stop'
@@ -35,7 +38,9 @@ function Get-Worker {
     [int]$workerId = 0
     if (-not [int]::TryParse((Get-Content -Raw -LiteralPath $PidFile), [ref]$workerId)) { return }
     $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $workerId"
-    if ($process -and $process.CommandLine -match [regex]::Escape($Main) -and $process.CommandLine -match '\bserve\b') {
+    $entrypoints = @([regex]::Escape($Main), [regex]::Escape($LegacyMain)) -join '|'
+    $serveCommand = '(?:^|\s)"?(?:{0})"?\s+serve(?:\s|$)' -f $entrypoints
+    if ($process -and $process.CommandLine -match $serveCommand) {
         return $process
     }
 }
@@ -75,13 +80,26 @@ function With-Tokens([scriptblock]$Body) {
         }
         & $Body
     } finally {
-        foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
     }
 }
 
 function Get-SlackSettings([switch]$UseSaved) {
-    $saved = Read-Json $Settings
-    $defaults = Read-Json (Join-Path $Runtime 'slack-defaults.json')
+    $defaults = $null
+    if (Test-Path -LiteralPath $CanonicalSettings -PathType Leaf) {
+        $saved = & $Python -X utf8 $SettingsTool read $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot read settings.toml.' }
+        $saved = $saved | ConvertFrom-Json
+    } else {
+        $saved = Read-Json $Settings
+        $defaults = Read-Json (Join-Path $Runtime 'slack-defaults.json')
+    }
     $fields = [ordered]@{app_id='Slack App ID from Basic Information (A...)'; channel_id='Private channel ID (C... or G...)'; user_id='Allowed member ID (U... or W...)'}
     $patterns = @{app_id='^A[A-Z0-9]+$'; channel_id='^[CG][A-Z0-9]+$'; user_id='^[UW][A-Z0-9]+$'}
     $values = [ordered]@{channel_name='project-coach'}
@@ -165,10 +183,18 @@ if ($Action -eq 'install') {
 }
 if ($Action -in @('configure', 'Secrets')) {
     if (Get-Worker) { throw 'Stop the worker before changing Slack configuration.' }
-    $values = Get-SlackSettings -UseSaved:($Action -eq 'Secrets')
+    $hasCanonicalSettings = Test-Path -LiteralPath $CanonicalSettings -PathType Leaf
+    if ($Action -eq 'configure' -or -not $hasCanonicalSettings) {
+        $values = Get-SlackSettings -UseSaved:($Action -eq 'Secrets')
+    }
     $encrypted = Get-EncryptedSlackTokens
     Save-Json $encrypted $TokenFile
-    Save-Json $values $Settings
+    if (-not $hasCanonicalSettings) {
+        Save-Json $values $Settings
+    } elseif ($Action -eq 'configure') {
+        ($values | ConvertTo-Json -Compress) | & $Python -X utf8 $SettingsTool write $PSScriptRoot
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot update settings.toml.' }
+    }
     Write-Output 'Slack settings and Windows DPAPI encrypted tokens saved. Run -Action Check next.'
     return
 }

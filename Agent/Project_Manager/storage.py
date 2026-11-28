@@ -92,6 +92,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS slack_progress (
                     event_key TEXT PRIMARY KEY, ts TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS slack_attachments (
+                    event_key TEXT PRIMARY KEY, file_ids TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS request_progress (
                     event_key TEXT PRIMARY KEY, stage TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
@@ -123,12 +126,20 @@ class Store:
         finally:
             db.close()
 
-    def enqueue(self, key, session, source, channel, ts, message):
+    def enqueue(self, key, session, source, channel, ts, message, file_ids=()):
         with self.connection() as db:
-            return db.execute(
+            added = db.execute(
                 "INSERT OR IGNORE INTO inbox VALUES (?,?,?,?,?,?,NULL,'pending')",
                 (key, session, source, channel, ts, message)
             ).rowcount == 1
+            if added and file_ids:
+                db.execute("INSERT INTO slack_attachments VALUES (?,?)", (key, pack(file_ids)))
+            return added
+
+    def attachment_ids(self, key):
+        with self.connection() as db:
+            row = db.execute("SELECT file_ids FROM slack_attachments WHERE event_key=?", (key,)).fetchone()
+        return json.loads(row["file_ids"]) if row else []
 
     def event(self, key):
         with self.connection() as db:
@@ -173,8 +184,12 @@ class Store:
             row = db.execute("SELECT state FROM threads WHERE session=?", (session,)).fetchone()
         return json.loads(row["state"]) if row else {"history": []}
 
-    def save_request_stage(self, key, stage):
+    def save_request_stage(self, key, stage, *, state=None):
         with self.connection() as db:
+            if state is not None:
+                db.execute("""INSERT INTO threads
+                    SELECT session, ? FROM inbox WHERE event_key=?
+                    ON CONFLICT(session) DO UPDATE SET state=excluded.state""", (pack(state), key))
             db.execute("INSERT OR REPLACE INTO request_progress VALUES (?,?,?)",
                        (key, stage, datetime.now(KST).isoformat(timespec="seconds")))
 

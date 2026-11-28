@@ -1,5 +1,8 @@
 import csv
 import io
+import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,11 +17,12 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web import SlackResponse
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from coach_slack import Service, connect
-from coach_store import Store
-from slack_evidence import collect
+from Agent.Position_Analyst.evidence import collect
+from Agent.Project_Coach.codex_model import CodexCoach
+from Agent.Project_Coach.slack_runtime import Service, connect, identify
+from Agent.Project_Coach.storage import Store
 
 
 SCOPE = {"app_id": "AC1", "team_id": "TC1", "channel_id": "CC1", "user_id": "UC1",
@@ -26,6 +30,7 @@ SCOPE = {"app_id": "AC1", "team_id": "TC1", "channel_id": "CC1", "user_id": "UC1
 ROOT = "1700000000.000001"
 OTHER = "1700000000.000020"
 FIXTURES = Path(__file__).with_name("fixtures")
+AGENT_ROOT = FIXTURES.parents[2]
 
 
 def event(index, text="", thread=None, files=(), subtype=None):
@@ -43,6 +48,45 @@ def answer(project, reply="가상 응답"):
             "open_items": ["재실행"], "next_action": "출력 기록"}}
 
 
+class CoachEntrypointTest(unittest.TestCase):
+    def test_coaching_prompt_starts_with_local_operations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            coach = CodexCoach(Path(directory), "mock-codex.exe")
+            response = answer("합성 CSV 검증")
+            event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(response)}}
+            with patch.object(coach, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(event))) as run:
+                self.assertEqual(coach.ask("가상 목표", [], [], {}), response)
+            guide = (AGENT_ROOT / "Project_Coach" / "OPERATIONS.md").read_text(encoding="utf-8")
+            self.assertTrue(run.call_args.args[2].startswith(guide + "\n"))
+            self.assertIn("가상 목표", run.call_args.args[2])
+
+    def test_standalone_status_reads_existing_database_from_another_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            isolated = Path(directory)
+            files = {
+                "Common": ("slack_settings.py", "slack_reply.py"),
+                "Project_Coach": ("main.py", "slack_runtime.py", "codex_model.py", "storage.py"),
+                "Position_Analyst": ("slack_runtime.py", "codex_model.py", "storage.py", "evidence.py"),
+            }
+            for role, names in files.items():
+                target = isolated / "Agent" / role
+                target.mkdir(parents=True)
+                for name in names:
+                    shutil.copyfile(AGENT_ROOT / role / name, target / name)
+            coach = isolated / "Agent" / "Project_Coach"
+            runtime = coach / ".runtime"
+            runtime.mkdir()
+            store = Store(runtime / "slack.sqlite3")
+            store.accept({"ts": ROOT, "event_id": "Ev1", "thread": ROOT, "kind": "coach",
+                          "text": "Stored request", "files": []})
+            elsewhere = isolated / "elsewhere"
+            elsewhere.mkdir()
+            result = subprocess.run([sys.executable, "-X", "utf8", str(coach / "main.py"), "status"],
+                                    cwd=elsewhere, capture_output=True, encoding="utf-8", timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["requests"], {"queued": 1})
+
+
 class CoachSlackTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -58,6 +102,18 @@ class CoachSlackTest(unittest.TestCase):
     def new_service(self):
         self.store = Store(self.runtime / "slack.sqlite3")
         return Service(self.store, self.client, "xoxb-test", SCOPE, self.coach)
+
+    def test_configured_bot_user_must_match_auth(self):
+        self.client.auth_test.return_value = {"team_id": "TC1", "user_id": "UB1", "bot_id": "BC1"}
+        self.client.bots_info.return_value = {"bot": {"app_id": "AC1", "user_id": "UB1"}}
+        self.client.conversations_info.return_value = {"channel": {"name": "project-coach", "is_private": True}}
+        self.client.conversations_members.return_value = {"members": ["UB1", "UC1"]}
+        tokens = {"PROJECT_COACH_SLACK_BOT_TOKEN": "xoxb-test", "PROJECT_COACH_SLACK_APP_TOKEN": "xapp-test"}
+        with patch("slack_sdk.WebClient", return_value=self.client), patch.dict("os.environ", tokens):
+            with self.assertRaisesRegex(ValueError, "봇 사용자 ID"):
+                identify({**SCOPE, "bot_user_id": "UOTHER"})
+            self.client.bots_info.assert_not_called()
+            self.assertEqual(identify(SCOPE)[3], SCOPE)
 
     def test_thread_isolation_and_duplicate_message(self):
         first = event(1, "<@UB1> 첫 안건")
@@ -99,7 +155,7 @@ class CoachSlackTest(unittest.TestCase):
         self.client.files_info.return_value = {"file": {"name": "qa_result.txt",
                                                        "url_private_download": "https://files.slack.com/fake"}}
         result = (FIXTURES / "qa_result.txt").read_bytes()
-        with patch("slack_evidence.fetch", return_value=(result, "text/plain", "utf-8")) as fetch:
+        with patch("Agent.Position_Analyst.evidence.fetch", return_value=(result, "text/plain", "utf-8")) as fetch:
             self.assertTrue(self.service.process_next())
             self.assertFalse(self.service.process_next())
         fetch.assert_called_once_with("https://files.slack.com/fake", "xoxb-test")
@@ -146,7 +202,7 @@ class CoachSlackTest(unittest.TestCase):
 
         socket.connect.side_effect = startup
         socket.send_socket_mode_response.side_effect = verify_ack
-        with patch("coach_slack.socket_client", return_value=(socket, hello, valid)):
+        with patch("Agent.Project_Coach.slack_runtime.socket_client", return_value=(socket, hello, valid)):
             connect(self.service, "xapp-test", self.runtime, listening=True)
         socket.send_socket_mode_response.assert_called_once()
         self.service = self.new_service()
@@ -211,7 +267,7 @@ class CoachSlackTest(unittest.TestCase):
             ("result.pdf", pdf.getvalue(), "[쪽 1]\nQA checklist"),
         )
         for name, data, expected in formats:
-            with self.subTest(name=name), patch("slack_evidence.fetch", return_value=(data, "text/plain", None)):
+            with self.subTest(name=name), patch("Agent.Position_Analyst.evidence.fetch", return_value=(data, "text/plain", None)):
                 self.client.files_info.return_value = {"file": {"name": name, "url_private": "https://files.slack.com/test"}}
                 extracted = collect("", ["FTEST"], self.client, "xoxb-test")[0]
                 self.assertEqual(extracted["source"], name)

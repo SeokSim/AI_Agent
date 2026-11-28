@@ -10,7 +10,8 @@ param(
 $ErrorActionPreference = "Stop"
 $writerRuntime = Join-Path $PSScriptRoot ".runtime"
 $writerPython = Join-Path $PSScriptRoot ".venv/Scripts/python.exe"
-$writerMain = Join-Path $PSScriptRoot "slack_bot.py"
+$writerMain = Join-Path $PSScriptRoot "main.py"
+$writerLegacyMain = Join-Path $PSScriptRoot "slack_bot.py"
 $writerPid = Join-Path $writerRuntime "server.pid"
 $writerStop = Join-Path $writerRuntime "stop"
 $writerTokens = [ordered]@{
@@ -23,8 +24,13 @@ function Get-WriterProcess {
         $idText = (Get-Content -LiteralPath $writerPid -Raw).Trim()
         if ($idText -match '^[0-9]+$') {
             $process = Get-CimInstance Win32_Process -Filter "ProcessId=$idText"
-            if ($process -and $process.CommandLine -like "*$writerMain*" -and $process.CommandLine -match '\bserve\b') {
-                return $process
+            if ($process) {
+                foreach ($entryPoint in @($writerMain, $writerLegacyMain)) {
+                    $entryPattern = [regex]::Escape($entryPoint)
+                    if ($process.CommandLine -match ('(?:^|\s)(?:"{0}"|{0})\s+serve(?:\s|$)' -f $entryPattern)) {
+                        return $process
+                    }
+                }
             }
         }
     }
@@ -44,7 +50,11 @@ function Invoke-WithWriterTokens([scriptblock]$Operation) {
         & $Operation
     } finally {
         foreach ($name in $previous.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
+            if ($null -eq $previous[$name]) {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
+            }
         }
     }
 }

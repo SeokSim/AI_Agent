@@ -66,7 +66,11 @@ function With-Credentials([scriptblock]$Operation) {
         & $Operation
     } finally {
         foreach ($name in $previous.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
+            if ($null -eq $previous[$name]) {
+                [Environment]::SetEnvironmentVariable($name, [NullString]::Value, "Process")
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
+            }
         }
     }
 }

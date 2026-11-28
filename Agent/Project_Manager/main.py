@@ -3,20 +3,22 @@ import logging
 import os
 import subprocess
 import sys
-import tomllib
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from uuid import UUID, uuid4
 
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from Agent.Common.slack_settings import read_settings
 from codex_model import Codex, ModelError
 from manager import Manager
 from sheets import Sheets, SheetsHTTPError
 from slack_runtime import check, identity, serve
 from storage import Store, atomic_write, file_lock
 
-
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
 RUNTIME = HERE / ".runtime"
 LOG = logging.getLogger("project_manager")
 
@@ -53,18 +55,17 @@ def load_google_path():
 
 
 def application():
-    settings = tomllib.loads((HERE / "settings.toml").read_text(encoding="utf-8"))
+    settings = read_settings(HERE)
     load_google_path()
     file = RotatingFileHandler(RUNTIME / "project_manager.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     file.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     LOG.addHandler(file)
     LOG.setLevel(logging.INFO)
     LOG.propagate = False
-    instructions = (HERE / "OPERATIONS.md").read_text(encoding="utf-8").split("\n## 기능별 검증 기록\n", 1)[0]
     spreadsheet = settings["google"]["spreadsheet_id"]
     store = Store(RUNTIME / "state.sqlite3")
     return settings, Manager(ROOT, store, Sheets(spreadsheet) if spreadsheet else None,
-                             Codex(settings["codex"], RUNTIME, instructions))
+                             Codex(settings["codex"], RUNTIME, HERE / "OPERATIONS.md"))
 
 
 def doctor(manager, settings):
@@ -93,8 +94,16 @@ def doctor(manager, settings):
         print("Google Sheets: 운영 문서 ID 설정 필요")
         okay = False
     try:
-        _, bot, _ = check(settings["slack"])
+        client, bot, _ = check(settings["slack"])
         print("Slack: 비공개 채널과 지정 사용자·봇 멤버십 확인 · 봇", bot)
+        scopes = next((value for name, value in client.auth_test().headers.items()
+                       if name.lower() == "x-oauth-scopes"), "")
+        if not scopes:
+            print("Slack 첨부: 현재 토큰의 files:read 확인 필요")
+        elif "files:read" in {scope.strip() for scope in scopes.split(",")}:
+            print("Slack 첨부: 현재 토큰의 files:read 확인")
+        else:
+            print("Slack 첨부: files:read 추가 및 앱 재설치 승인 대기")
     except Exception as error:
         response = getattr(error, "response", None)
         code = response.get("error") if response is not None else type(error).__name__

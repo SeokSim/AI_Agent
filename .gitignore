@@ -2,9 +2,8 @@
 /Project/
 /.codex/config.toml
 /Agent/에이전트_구축점검.md
-/Agent/Agent_Builder/settings.json
-/Agent/Project_Manager/settings.toml
-/Agent/Application_Writer/settings.toml
+/Agent/*/settings.json
+/Agent/*/settings.toml
 
 # Local execution state and credentials
 .runtime/
