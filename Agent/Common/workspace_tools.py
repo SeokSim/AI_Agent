@@ -105,10 +105,22 @@ def notion_page_document(process, page_id):
                     or item.get("status") != "completed" or item.get("error")
                     or item["arguments"].get("id") != page_id):
                 continue
-            page = item["result"]["structured_content"]
-            if page["id"] != page_id or page["metadata"]["type"] != "page" or page.get("truncated"):
+            result = item["result"]
+            if result.get("isError") or result.get("is_error"):
                 continue
-            content = re.search(r"(?:^|\n)<content>\s*\n(.*?)\n</content>\s*\n</page>\s*$", page["text"], re.DOTALL)
+            page = result.get("structured_content", result.get("structuredContent"))
+            if page is None:
+                blocks = result.get("content", [])
+                if len(blocks) != 1 or blocks[0].get("type") != "text":
+                    continue
+                page = json.loads(blocks[0]["text"])
+            if (page["id"] != page_id or page["metadata"]["type"] != "page" or page.get("truncated")
+                    or page.get("unknown_block_count") or page.get("unknown_block_ids")):
+                continue
+            # Database rows include their parent schema after the page. Only the page body is evidence.
+            content = re.search(r"(?:^|\n)<content>[ \t]*\n(.*?)\n</content>\s*\n</page>\s*"
+                                r"(?:<parent-data-source-schema\b[^>]*>.*?</parent-data-source-schema>\s*)?\Z",
+                                page["text"], re.DOTALL)
             if content and 0 < len(content[1].strip()) <= 100_000:
                 body = re.sub(r"\\([\\`*_{}\[\]()#+.!|>\-])", r"\1", content[1]).strip()
                 name = page.get("title")
