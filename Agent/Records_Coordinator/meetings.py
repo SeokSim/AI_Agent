@@ -24,6 +24,18 @@ def metadata(event):
     return (value.get("event_type"), value.get("event_payload", {})) if isinstance(value, dict) else (None, {})
 
 
+def chat_only_turn(event, private_turns):
+    from Agent.Common.mention_meeting import chat_only
+    text = event.get("text")
+    if (event.get("user") and not any(event.get(k) for k in ("bot_id", "app_id", "bot_profile"))
+            and isinstance(text, str) and chat_only(text)):
+        private_turns.add(event["ts"])
+        return True
+    fields = metadata(event)[1]
+    return isinstance(fields, dict) and any(isinstance(fields.get(k), str) and fields[k] in private_turns
+                                           for k in ("trigger", "origin"))
+
+
 class Meetings:
     def __init__(self, scope, store, slack, model, notion, notify):
         self.scope, self.store, self.slack, self.model, self.notion, self.notify = (
@@ -40,13 +52,15 @@ class Meetings:
         return None
 
     def read(self, thread):
-        records = []
+        records, private_turns = [], set()
         for event in self.slack.thread(thread):
             ts = event.get("ts")
             if not fits(TS, ts) or event.get("user") == self.slack.user or event.get("bot_id") == self.slack.bot:
                 continue
             sender = self.scope.senders.get(event.get("bot_id"))
             if (event.get("bot_id") or event.get("app_id") or event.get("subtype") == "bot_message") and not sender:
+                continue
+            if chat_only_turn(event, private_turns):
                 continue
             text = event.get("text", "")
             who = sender.role if sender else event.get("user", "미정")
@@ -60,7 +74,7 @@ class Meetings:
     def run(self, thread, state):
         if state.get("scope") != self.scope.version:
             raise Review("회의록의 연결 범위가 변경됐습니다. 저장 대상을 다시 확인해 주세요.")
-        if ("rendered" in state and not state.get("creating") and not state.get("attempted_update")
+        if ("rendered" in state and not any(state.get(flag) for flag in ("creating", "adding_managed", "attempted_update"))
                 and digest(self.read(thread)) != state["source_hash"]):
             state.pop("rendered")
         if "rendered" not in state:

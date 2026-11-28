@@ -11,6 +11,10 @@ review_branch = "codex/records-review"
 spreadsheet_id = "example_spreadsheet_id_replace"
 sheet_tab = "변경 이력"
 notion_parent_id = "00000000-0000-0000-0000-000000000000"
+# 홈 ‘프로젝트·자료 목록’의 데이터 원본 ID. 설정하면 새 회의록은 홈에서 바로 열리는 행으로 생성한다.
+# 기존 저장 페이지의 ID와 링크는 유지한다. 실제 값은 로컬 설정에만 둔다.
+# 최초 설정 후 승인받은 ID로 manage.ps1 ApproveMeetingCatalog -DataSourceId 를 한 번 실행한다.
+# meeting_data_source_id = "00000000-0000-0000-0000-000000000000"
 
 [senders.BEXAMPLE]
 role = "Project_Lead"

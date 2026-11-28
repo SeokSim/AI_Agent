@@ -171,6 +171,7 @@ class Scope:
     lead_projects: dict = field(default_factory=dict)
     lead_approval: dict | None = None
     change_history: ChangeHistory | None = None
+    meeting_data_source_id: str | None = None
 
     @property
     def version(self):
@@ -198,6 +199,11 @@ class Scope:
             raise ValueError("전용 Sheets ID와 탭을 확인하세요.")
         if not fits(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", parent):
             raise ValueError("Notion 상위 페이지 ID를 확인하세요.")
+        catalog = records.get("meeting_data_source_id")
+        if catalog is not None:
+            if not fits(r"(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", catalog):
+                raise ValueError("홈 회의록 표의 Notion 데이터 원본 ID를 확인하세요.")
+            catalog = str(UUID(catalog))
         senders = read_senders(values.get("senders", {}))
         projects = values.get("lead_projects", {})
         if not isinstance(projects, dict):
@@ -219,7 +225,11 @@ class Scope:
             raise ValueError("변경 전용 채널은 회의·승인 채널과 다른 채널이어야 합니다.")
         if history and any(sender.app_id == slack.get("app_id") for sender in history.senders.values()):
             raise ValueError("변경 전용 채널에는 기록 담당 외의 발신 앱을 등록하세요.")
-        return cls(slack, senders, branch, sheet, tab, parent, records.get("approved") is True, projects, approval, history)
+        if catalog and (catalog == str(UUID(parent)) or
+                        history and catalog in {history.notion_data_source_id, history.handbook_data_source_id}):
+            raise ValueError("회의록에는 자료 목록 전용 데이터 원본을 사용하세요.")
+        return cls(slack, senders, branch, sheet, tab, parent, records.get("approved") is True,
+                   projects, approval, history, catalog)
 
 
 @dataclass(frozen=True)

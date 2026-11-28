@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 
 from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import MissingMaterial, closing_request, source_material, write_paper
+from Agent.Common.meeting_peer_review import compare_papers
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Project_Lead.meeting_protocol import ROLE_NAMES, metadata
 from Agent.Records_Coordinator.codex_model import Model, schema
@@ -82,6 +83,30 @@ def sender(message, roster):
                  and app == identity["app_id"] and message.get("user") in (None, identity["bot_user_id"])), None)
 
 
+def same_post_body(message, answer):
+    if message.get("text") != answer["text"]:
+        return False
+    # Slack assigns block_id and may generate a plain rich-text section for a text-only post.
+    blocks = [{k: v for k, v in block.items() if k != "block_id"} for block in (message.get("blocks") or [])]
+    expected = answer.get("blocks") or []
+    if expected or not blocks:
+        return blocks == expected
+    if len(blocks) != 1 or blocks[0].get("type") != "rich_text":
+        return False
+    sections = blocks[0].get("elements", [])
+    if len(sections) != 1 or sections[0].get("type") != "rich_text_section":
+        return False
+    visible = []
+    for part in sections[0].get("elements", []):
+        if set(part) == {"type", "text"} and part["type"] == "text":
+            visible.append(part["text"])
+        elif set(part) == {"type", "user_id"} and part["type"] == "user":
+            visible.append(f"<@{part['user_id']}>")
+        else:
+            return False
+    return "".join(visible) == answer["text"]
+
+
 def assigned_question(message, roster, role):
     """Read the role's question from a targeted Lead post, including its actual Slack mention."""
     kind, note = metadata(message)
@@ -107,6 +132,30 @@ def scope_stamp(roster, people):
 def plain_opinion(text):
     # Robot-authored prose cannot issue Slack broadcast or user group pings.
     return re.sub(r"<![^>]+>", "", MENTION.sub("@참여자", text)).strip()
+
+
+def meeting_labels(messages, registered_project):
+    """Use user-supplied labels and one common topic for this thread's papers."""
+    human_texts = [m["text"] for m in messages if m["speaker"] == "사용자"]
+    project, topic = registered_project, ""
+    for message in human_texts:
+        labels = re.findall(r"(?m)^[ \t]*(프로젝트명?|안건)[ \t]*[:：][ \t]*([^\n]{1,120})$", message)
+        for key, value in labels:
+            clean = MENTION.sub("", value).strip()
+            if key.startswith("프로젝트") and not registered_project:
+                project = clean
+            elif key == "안건":
+                topic = clean[:90]
+    if not topic and human_texts:
+        # The original question is already in the shared meeting, but file URLs,
+        # identification numbers or personal contact details should not become titles.
+        for line in human_texts[0].splitlines():
+            clean = MENTION.sub("", line).strip()
+            if (clean and len(clean) <= 90 and not clean.startswith(("프로젝트:", "프로젝트명:", "프로젝트 :"))
+                    and not re.search(r"https?://|[\w.+-]+@[\w.-]+|\d{6,}|<[^>]+>", clean)):
+                topic = clean
+                break
+    return project, topic
 
 
 def is_person(message, people):
@@ -189,6 +238,12 @@ def opinion(role, context, available, can_ask, runtime, *, executable=None):
               "chat에서는 나중에 확인하겠다는 약속을 하지 않는다.")
     fields = {k: {"type": "string"} for k in ("reply", "ask_role", "question")}
     fields["mode"] = {"type": "string", "enum": ["chat", "material", "minutes"]}
+    if role == "Project_Lead" and can_ask:
+        fields["review_requests"] = {"type": "array", "items": schema({
+            "role": {"type": "string"}, "question": {"type": "string"}})}
+        guide += (" 여러 역할의 자료 검토를 요청한 경우 review_requests에 실제 필요한 참여 역할과 역할별 검토 질문을 "
+                  "하나씩 쓴다. 검토자들이 각자 문서를 먼저 작성하고 서로의 문서를 읽을 논점이 있어야 한다. "
+                  "간단한 질문에는 빈 배열을 쓴다. 이미 직접 멘션된 역할은 다시 부르지 않는다.")
     return structured(role, guide, {"conversation": context, "roles_you_can_ask": available if can_ask else []},
                       schema(fields), runtime=runtime, executable=executable)
 
@@ -256,6 +311,16 @@ class MentionMeeting:
         if not people or (own.get("app_id"), own.get("bot_user_id")) != (self.scope["app_id"], self.scope["bot_user_id"]):
             return None
         return roster, people
+
+    def project_title(self, team, channel):
+        if self.projects.is_file():
+            with closing(sqlite3.connect(self.projects.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lead_projects'").fetchone():
+                    row = db.execute("SELECT body FROM lead_projects WHERE team=? AND channel=? AND phase IN ('partial','ready')",
+                                     (team, channel)).fetchone()
+                    if row:
+                        return json.loads(row[0]).get("title", "")
+        return ""
 
     def review_app(self, channel):
         try:
@@ -349,17 +414,57 @@ class MentionMeeting:
                         json.dumps({"received_review_app": received_app}) if received_app else None))
         return True
 
-    def messages(self, row, latest=None):
+    def messages(self, row, latest=None, *, include_changes=False):
         cursor = None
         while True:
             page = self.client.conversations_replies(channel=row["channel"], ts=row["thread"], cursor=cursor,
                                                      latest=latest, inclusive=True, limit=100, include_all_metadata=True)
             for message in page["messages"]:
-                if (message.get("thread_ts") or message["ts"]) == row["thread"] and not message.get("hidden"):
+                if include_changes or ((message.get("thread_ts") or message.get("ts")) == row["thread"]
+                                       and not message.get("hidden")):
                     yield message
             cursor = (page.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
                 return
+
+    def recover_reply(self, row, roster, answer):
+        """Adopt a lost send only when the original, complete post is unique."""
+        self.check_private(row["channel"])
+        expected = answer["metadata"]
+        stage = expected["event_payload"].get("stage", "opinion")
+        candidates = {}
+        for event in self.messages(row, include_changes=True):
+            if event.get("channel", row["channel"]) != row["channel"]:
+                continue
+            changed = event.get("subtype") in ("message_changed", "message_deleted", "tombstone")
+            envelopes = (event, event.get("message"), event.get("previous_message")) if changed else (event,)
+            for message in envelopes:
+                if (not isinstance(message, dict) or message.get("thread_ts") != row["thread"]
+                        or message.get("channel", row["channel"]) != row["channel"]
+                        or sender(message, roster) != self.role):
+                    continue
+                kind, data = metadata(message)
+                ts = message.get("ts", "")
+                if (not isinstance(ts, str) or not TS.fullmatch(ts) or ts <= row["ts"]
+                        or kind != OPINION or data.get("trigger") != row["ts"]
+                        or data.get("stage", "opinion") != stage):
+                    continue
+                matches = (not changed and not message.get("hidden") and "edited" not in message
+                           and message.get("subtype") in (None, "bot_message")
+                           and message.get("type", "message") == "message" and message.get("metadata") == expected
+                           and same_post_body(message, answer))
+                candidates[ts] = candidates.get(ts, True) and matches
+        if len(candidates) == 1 and all(candidates.values()):
+            return next(iter(candidates))
+        if candidates:
+            answer["_delivery_review"] = "같은 발신의 답글이 여러 개이거나 편집·삭제·내용 변경이 확인됐습니다."
+        else:
+            answer["_delivery_lookups"] = answer.get("_delivery_lookups", 0) + 1
+            if answer["_delivery_lookups"] >= 3:
+                answer["_delivery_review"] = "원문 스레드를 세 차례 조회했지만 발신한 답글을 확인하지 못했습니다."
+        if "_delivery_review" in answer:
+            LOG.warning("회의 답글 원문 확인 필요 (%s / %s): %s", self.role, row["ts"], answer["_delivery_review"])
+        return None
 
     def prepare(self, row, roster, people):
         history = deque(maxlen=15)
@@ -433,18 +538,12 @@ class MentionMeeting:
                 return None
         targets = mentions(current["text"])
         available = [r for r, identity in roster.items() if identity["bot_user_id"] not in targets and r != self.role]
-        questions = options.get("review_questions")
+        questions = options.get("review_questions", {})
+        if questions and (not relayed or not set(questions) <= set(available)):
+            return None
         if questions:
-            if not relayed or not set(questions) <= set(available):
-                return None
-            text = ("공통 사전자료를 읽고 아래 질문을 각각 검토해 주세요. 근거와 의견을 같은 회의 자료에 "
-                    "정리한 뒤 이 스레드에 요약과 문서 링크를 공유해 주세요.")
-            for role, question in questions.items():
-                text += f"\n\n<@{roster[role]['bot_user_id']}> {question}"
-            return {"text": text, "_work": "chat", "metadata": {"event_type": OPINION, "event_payload": {
-                "trigger": row["ts"], "origin": row["ts"], "thread": row["thread"], "to": "",
-                "review_roles": list(questions), "stage": "opinion"}}}
-        if question_for_role:
+            answer = {}
+        elif question_for_role:
             # The document worker reads the source next. An acknowledgement cannot assess its contents or access.
             answer = {"reply": "담당 질문을 받았습니다.", "mode": "material"}
         else:
@@ -454,6 +553,27 @@ class MentionMeeting:
             except (RuntimeError, OSError, ValueError) as error:
                 LOG.warning("회의 의견 생성 실패 (%s)", type(error).__name__)
                 answer = {"reply": "지금은 제 의견을 생성하지 못했습니다. 잠시 후 이 스레드에서 다시 불러 주세요."}
+        requests = answer.get("review_requests")
+        if self.role == "Project_Lead" and direct and not chat_only(current["text"]) and isinstance(requests, list):
+            selected = {}
+            for item in requests:
+                if not isinstance(item, dict):
+                    continue
+                reviewer, question = item.get("role"), item.get("question")
+                if (isinstance(reviewer, str) and reviewer in available and isinstance(question, str)
+                        and 0 < len(question.strip()) <= 450 and len(question.splitlines()) == 1
+                        and "<" not in question and ">" not in question):
+                    selected[reviewer] = question.strip()
+            if selected:
+                questions = selected
+        if questions:
+            text = ("아래 논점을 각자의 Notion 문서에 근거와 함께 정리하고 이 스레드에 공유해 주세요. "
+                    "참여 역할의 문서가 모이면 서로의 판단을 대조합니다.")
+            for role, question in questions.items():
+                text += f"\n\n<@{roster[role]['bot_user_id']}> {question}"
+            return {"text": text, "_work": "chat", "metadata": {"event_type": OPINION, "event_payload": {
+                "trigger": row["ts"], "origin": row["ts"], "thread": row["thread"], "to": "",
+                "review_roles": list(questions), "stage": "opinion"}}}
         # Model output may quote a user mention; only the authorized handoff can ping another app.
         text = plain_opinion(answer["reply"])[:2800]
         target = answer.get("ask_role") if direct and answer.get("ask_role") in available else None
@@ -475,7 +595,16 @@ class MentionMeeting:
             text = ("회의 내용을 정리해 이 스레드에 회의록을 공유하겠습니다." if mode == "minutes"
                     else text + "\n검토 결과와 근거를 정리해 이 스레드에 공유하겠습니다.")
         message = {"text": text} if target else slack_reply(text)
-        return {**message, "_work": mode, "metadata": {"event_type": OPINION, "event_payload": {
+        peers = [] if not direct else [role for role, ident in roster.items() if ident["bot_user_id"] in targets]
+        if question_for_role:
+            peers = note["review_roles"]
+        if relayed:
+            peers = []  # Other roles cannot receive a relayed human request directly.
+        group = {"_peers": peers} if mode == "material" and self.role in peers and len(peers) > 1 else {}
+        if group and not question_for_role:
+            message = slack_reply("담당 자료를 확인해 제 검토 문서를 공유하겠습니다. 참여 역할의 자료를 읽은 뒤 의견을 나누겠습니다.")
+            target = None
+        return {**message, **group, "_work": mode, "metadata": {"event_type": OPINION, "event_payload": {
             "trigger": row["ts"], "origin": row["ts"] if direct else note["origin"],
             "thread": row["thread"], "to": target or "", "stage": "accepted" if mode in ("material", "minutes") else "opinion"}}}
 
@@ -514,7 +643,12 @@ class MentionMeeting:
             raise MissingMaterial("검토를 요청한 원문이 변경되었거나 사라졌습니다. 현재 기준을 알려 주세요.")
         previous = self.documents.source_page(row["team"], row["channel"], row["thread"])
         materials = source_material(messages, self.client, row["channel"], self.runtime, self.executable, previous)
-        return write_paper(self.role, mode, materials, request, self.research)
+        doc = write_paper(self.role, mode, materials, request, self.research)
+        if mode == "material":
+            doc["project"], topic = meeting_labels(messages, self.project_title(row["team"], row["channel"]))
+            if topic:
+                doc["topic"] = topic
+        return doc
 
     def replay_review(self, channel, thread, trigger, questions):
         """Enqueue one previously sent review comment with its explicitly requested role questions."""
@@ -576,11 +710,62 @@ class MentionMeeting:
         return {**slack_reply(text), "_work": mode, "metadata": {"event_type": OPINION, "event_payload": {
             "trigger": row["ts"], "origin": row["ts"], "thread": row["thread"], "to": "", "stage": stage}}}
 
+    def peer_turn(self, row, audience, answer):
+        roster, people = audience
+        roles = answer["_peers"]
+        papers = {paper["role"]: paper for paper in self.documents.saved_papers(
+            row["team"], row["channel"], row["thread"]) if paper["ts"] == row["ts"] and paper["role"] in roles}
+        shared, unavailable = set(), set()
+        closing = False
+        # The shared document queue is the cheap readiness check. Consult Slack only
+        # after all papers are ready or when a delayed participant needs reconciling.
+        overdue = time.time() - answer["_started"] > 120
+        if len(papers) == len(roles) or overdue:
+            self.check_private(row["channel"])
+            for message in self.messages(row):
+                role = sender(message, roster)
+                kind, note = metadata(message)
+                if (message["ts"] > row["ts"] and is_person(message, people) and not message.get("edited")
+                        and closing_request(message.get("text", ""))):
+                    closing = True
+                if (role in roles and kind == OPINION and note.get("trigger") == row["ts"]
+                        and note.get("thread") == row["thread"] and not message.get("edited")):
+                    if (note.get("stage") == "result" and role in papers
+                            and papers[role]["url"] in message.get("text", "")):
+                        shared.add(role)
+                    elif note.get("stage") in ("opinion", "result") and role not in papers:
+                        unavailable.add(role)
+        missing = sorted(set(roles) - (shared if len(papers) == len(roles) else papers.keys()))
+        if missing:
+            if closing or unavailable:
+                return "ready", self.followup(row, "상호 검토 자료 공유를 확인하지 못한 역할 · "
+                                              + ", ".join(missing) + ". 이 역할의 의견은 비교 결과에 포함하지 않았습니다.",
+                                              "peer_incomplete"), 0
+            if not answer.get("_peer_delay") and overdue:
+                result = self.followup(row, "상호 검토에 필요한 문서 공유를 기다립니다. 대기 역할 · " + ", ".join(missing),
+                                       "peer_wait", "await_peers")
+                result.update(_peers=roles, _peer_delay=True, _started=answer["_started"])
+                return "ready", result, 0
+            return "peers", answer, 60 if overdue else 15
+        own = papers[self.role]
+        try:
+            comparison = compare_papers(self.role, papers, own["topic"], self.runtime, self.executable, self.research)
+        except (MissingMaterial, RuntimeError, ValueError):
+            return "ready", self.followup(row, "참여 역할의 Notion 본문과 검토 근거를 모두 대조하지 못했습니다. "
+                                          "문서 접근과 인용을 확인한 후 다시 검토해 주세요.", "peer_blocked"), 0
+        result = self.followup(row, comparison, "peer_review", "archive_peer")
+        result["metadata"]["event_payload"]["sources"] = {role: paper["url"] for role, paper in papers.items()
+                                                          if role != self.role}
+        result["_peer_doc"] = {"topic": own["topic"], "heading": "다른 역할의 근거를 반영한 검토",
+                               "kind": "peer_review", "summary": comparison.splitlines()[1],
+                               "body": comparison, "missing": ""}
+        return "ready", result, 0
+
     def process_next(self):
         key = self.scope["app_id"], self.scope["team_id"]
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT rowid,* FROM turns WHERE app=? AND team=? AND state IN ('queued','ready','unknown','working','waiting')
+            row = db.execute("""SELECT rowid,* FROM turns WHERE app=? AND team=? AND state IN ('queued','ready','unknown','working','waiting','peers','archiving')
                                 AND due<=? ORDER BY ts LIMIT 1""", (*key, time.time())).fetchone()
             if row is None:
                 return False
@@ -603,6 +788,18 @@ class MentionMeeting:
                 key_doc = self.documents.identifier(row["team"], row["channel"], row["thread"], row["ts"], self.role)
                 if stamp != scope_stamp(*audience):
                     state = "rejected"
+                elif before == "peers":
+                    state, answer, delay = self.peer_turn(row, audience, answer)
+                elif before == "archiving":
+                    receipt_id = self.documents.submit(row["team"], row["channel"], row["thread"], answer["_post_ts"],
+                                                       self.role, stamp, answer["_peer_doc"])
+                    receipt = self.documents.receipt(receipt_id)
+                    if receipt["state"] == "blocked":
+                        answer = self.followup(row, "상호 검토는 공유했고 회의록 저장을 확인해야 합니다. " + receipt["error"],
+                                               "peer_archive_blocked")
+                        state = "ready"
+                    else:
+                        state, delay = ("sent", 0) if receipt["state"] == "saved" else ("archiving", 5)
                 elif before == "working":
                     pending = self.documents.pending_roles(row) if mode == "minutes" else []
                     if pending:
@@ -632,17 +829,22 @@ class MentionMeeting:
                     if receipt and receipt["state"] == "saved":
                         text = ("[기록 완료] " + title_link(receipt["title"], receipt["url"]) + "\n결과 : "
                                 + (answer.get("_summary") or "자료의 저장 본문을 확인했습니다."))
-                        answer, state = self.followup(row, text), "ready"
+                        delivery = self.followup(row, text)
+                        if answer.get("_peers"):
+                            delivery.update(_work="await_peers", _peers=answer["_peers"], _started=answer["_started"])
+                        answer, state = delivery, "ready"
                     elif receipt and receipt["state"] == "blocked":
                         answer, state = self.followup(row, "Notion 저장에 확인이 필요합니다. " + receipt["error"]), "ready"
                     elif not answer.get("_delay_notified") and time.time() - answer.get("_started", time.time()) > 120:
                         pending = self.followup(row, "검토 자료를 작성했고 Notion 반영을 기다리고 있습니다. 저장 본문을 확인하면 여기에 공유하겠습니다.", "delay", "wait")
-                        pending.update(_delay_notified=True, _summary=answer.get("_summary", ""))
+                        pending.update(_delay_notified=True, _summary=answer.get("_summary", ""),
+                                       _peers=answer.get("_peers", []), _started=answer["_started"])
                         answer, state = pending, "ready"
                     else:
                         state, delay = "waiting", 3
                 else:
-                    next_state = "working" if mode in ("material", "minutes") else "waiting" if mode == "wait" else "sent"
+                    next_state = {"material": "working", "minutes": "working", "wait": "waiting",
+                                  "await_peers": "peers", "archive_peer": "archiving"}.get(mode, "sent")
                     if before == "ready":
                         self.check_private(row["channel"])
                         posting = True
@@ -650,15 +852,19 @@ class MentionMeeting:
                         reply = self.client.chat_postMessage(channel=row["channel"], thread_ts=row["thread"],
                                                              unfurl_links=False, unfurl_media=False, **wire)
                         state = next_state if reply.get("ts") else "unknown"
+                        if next_state == "archiving" and state != "unknown":
+                            answer["_post_ts"] = reply["ts"]
                     else:
-                        stage = answer.get("metadata", {}).get("event_payload", {}).get("stage", "opinion")
-                        state = "unknown"
-                        for message in self.messages(row):
-                            kind, data = metadata(message)
-                            if (sender(message, audience[0]) == self.role and kind == OPINION
-                                    and data.get("trigger") == row["ts"] and data.get("stage", "opinion") == stage):
-                                state = next_state
-                                break
+                        posted = self.recover_reply(row, audience[0], answer)
+                        if posted:
+                            state = next_state
+                            if state == "archiving":
+                                answer["_post_ts"] = posted
+                        else:
+                            state = "delivery_review" if "_delivery_review" in answer else "unknown"
+                    # Let the other roles publish before the first all-papers check.
+                    if state == "peers":
+                        delay = 3
                 response = json.dumps([stamp, answer], ensure_ascii=False)
         except Exception as error:
             LOG.warning("회의 멘션 처리 지연 (%s / %s)", before, type(error).__name__)
@@ -679,5 +885,5 @@ class MentionMeeting:
             self.documents.track(row, self.role, False)
         with self.db() as db:
             db.execute("UPDATE turns SET state=?,response=?,due=?,tries=tries+1 WHERE rowid=?",
-                       (state, response if state in ("queued", "ready", "working", "waiting", "unknown") else None, time.time() + delay, row["rowid"]))
+                       (state, response if state not in ("sent", "rejected") else None, time.time() + delay, row["rowid"]))
         return True

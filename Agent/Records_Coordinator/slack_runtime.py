@@ -536,7 +536,7 @@ class Worker:
                 self.run_meeting(thread, state)
             return
         else:
-            if state.get("creating"):
+            if any(state.get(flag) for flag in ("creating", "adding_managed", "attempted_update")):
                 self.run_meeting(thread, state)
                 if state["pending"]:
                     raise Uncertain("첫 페이지 저장 결과를 확인한 뒤 이 답변을 다시 처리합니다.")
@@ -637,6 +637,8 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
     mentions = (MentionMeeting("Records_Coordinator", runtime, slack.client, {**slack.scope, "bot_user_id": slack.user},
                                executable=executable)
                 if serving else None)
+    if worker:
+        worker.lead.documents = mentions.documents
 
     def may_publish(row):
         audience = room(slack.scope["team_id"], slack.scope["user_id"], row["channel"])
@@ -673,7 +675,8 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             if valid.is_set() and (workspace.process_next() or (worker and (worker.deliver() or worker.process()))
                                    or mentions.process_next()
                                    or (worker and mentions.documents.publish(slack.scope["team_id"],
-                                                                            worker.meetings.notion, may_publish))):
+                                                                            worker.meetings.notion, may_publish,
+                                                                            records=worker.store))):
                 continue
             wake.wait(0.5)
             wake.clear()

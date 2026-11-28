@@ -5,10 +5,12 @@ from html import unescape
 import re
 
 from Agent.Common.slack_reply import title_link
+from Agent.Project_Lead.meeting_protocol import ROLE_REPLY, ROLE_REQUEST, MeetingInput, pre_read_spec, role_result
 
-from .contracts import IDENTIFIER, QUESTION, TS, Review, Uncertain, digest, fits, line
+from .contracts import IDENTIFIER, QUESTION, TS, Review, Sender, Uncertain, digest, fits, line
 from .lead_approvals import ApprovedProject
-from .meetings import metadata, reader_text
+from .meeting_discussion import formal_paper_note, peer_review_note
+from .meetings import chat_only_turn, metadata, permalink, reader_text
 from .notion import save_managed_page
 
 
@@ -41,10 +43,37 @@ def question_options(question):
             for plain, bold, rich, value in OPTION_LINE.findall(unescape(source))]
 
 
+def role_note(fields, request, original, accepted, reply_url):
+    """Link the quoted edition only when the Lead's request and the role's reply agree."""
+    result = role_result(fields)
+    source = request.get("pre_read")
+    if not source and not result:
+        return original
+    quote = fields.get("pre_read_quote")
+    version = fields.get("pre_read_version")
+    if source and not (result and isinstance(source, dict) and line(quote, 500)
+                       and source.get("version") == version and accepted.get("link") == reply_url
+                       and accepted.get("pre_read_version") == version and accepted.get("pre_read_quote") == quote):
+        return "자료 확인 대기 · 요청한 개정판에서 리드가 대조한 회신을 확인할 수 없습니다."
+    lines = [result["conclusion"], "근거 · " + result["evidence"]]
+    if source:
+        try:
+            edition = pre_read_spec(f"{source.get('url', '')} | {source.get('version', '')}")
+        except MeetingInput:
+            edition = {}
+        if edition and source.get("page_id") == edition["page_id"]:
+            lines.append(f"읽은 자료 · <{edition['url']}|공용 사전자료 {edition['version']}>\n원문 근거 · {quote}")
+        else:
+            lines.append("자료 확인 대기 · 요청에서 지정한 문서 위치를 확인할 수 없습니다.")
+    lines.extend(("이견 · " + result["disagreement"], "영향 · " + result["impact"]))
+    return "\n".join(lines)
+
+
 class LeadRecords:
     def __init__(self, scope, store, slack, notion, sheets, approvals=None):
         self.scope, self.store, self.slack, self.notion, self.sheets = scope, store, slack, notion, sheets
         self.approvals = approvals
+        self.documents = None
 
     def authorization(self, project):
         if self.approvals:
@@ -145,25 +174,86 @@ class LeadRecords:
         title = unescape(root_text.split("\n", 1)[0]).removeprefix("회의 ").strip()
         if not line(title, 140):
             raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
-        notes = []
+        notes, requests, initial_requests, private_turns = [], {}, {}, set()
+        chat_only_turn(root, private_turns)
+        accepted = papers = None
         for stamp, message in sorted(messages.items()):
             if not thread < stamp < decision_ts or message.get("edited") or message.get("hidden"):
                 continue
             kind, fields = metadata(message)
-            member = self.scope.senders.get(message.get("bot_id"))
-            if not member and self.scope.change_history:
-                member = self.scope.change_history.senders.get(message.get("bot_id"))
-            text = message.get("text", "").strip()
+            if not isinstance(fields, dict) or message.get("thread_ts") != thread:
+                continue
+            text = message.get("text")
+            if not isinstance(text, str):
+                text = ""
+            text = text.strip()
+            if chat_only_turn(message, private_turns):
+                continue
+            request_key = (fields.get("role"), fields.get("request_id"))
+            if kind in (ROLE_REQUEST, ROLE_REPLY):
+                if (not all(isinstance(value, str) for value in request_key)
+                        or any(fields.get(k) != data[k] for k in ("project_id", "agenda_id", "thread_ts"))):
+                    continue
+                if kind == ROLE_REQUEST:
+                    if self.trusted(message, binding) and fields.get("sender_role") == "Project_Lead":
+                        requests[request_key] = (stamp, fields)
+                        if fields.get("paper_workflow") == 1 and fields.get("paper_phase") != "peers":
+                            initial_requests[fields["role"], stamp] = fields
+                    continue
+            bot = message.get("bot_id")
+            registered = self.scope.change_history.senders.get(bot) if self.scope.change_history else None
+            member = registered or self.scope.senders.get(bot)
+            if bot == self.slack.bot and message.get("user") == self.slack.user:
+                member = Sender("Records_Coordinator", app_id=self.scope.slack["app_id"])
             if not text:
                 continue
             if (member and (not member.app_id or member.app_id == slack_app(message))
-                    and kind in {"lead_meeting_role_reply_v1", "agent_meeting_opinion_v1"}
+                    and kind in {ROLE_REPLY, "agent_meeting_opinion_v1"}
                     and (approved.members is None or message.get("user") in approved.members)):
-                if kind == "lead_meeting_role_reply_v1" and (fields.get("agenda_id") != data["agenda_id"]
-                                                            or fields.get("role") != member.role):
-                    continue
-                if fields.get("stage") in ("accepted", "delay"):
-                    continue
+                if kind == ROLE_REPLY:
+                    sent = requests.get(request_key)
+                    if (fields["role"] != member.role or not sent or sent[1].get("recipient_app_id") != slack_app(message)):
+                        continue
+                    request_ts, request = sent
+                    if accepted is None:
+                        accepted = self.approvals.meeting_results(data["project_id"], channel, thread,
+                            data["agenda_id"]) if self.approvals else {}
+                    reply_url = permalink(channel, stamp)
+                    verified = accepted.get((member.role, reply_url), {})
+                    text = role_note(fields, request, text, verified, reply_url)
+                    if request.get("paper_workflow") or fields.get("paper_workflow"):
+                        team = self.scope.slack["team_id"]
+                        if papers is None:
+                            papers = self.documents.saved_papers(team, channel, thread) if self.documents else []
+                        receipt = None
+                        if self.documents and request.get("paper_phase") == "peers" and fields.get("peer_review_url"):
+                            key = self.documents.identifier(team, channel, thread, request_ts, member.role)
+                            receipt = self.documents.receipt(key)
+                        text = formal_paper_note(member.role, fields, request, request_ts, verified, text,
+                                                 papers, initial_requests, receipt)
+                else:
+                    stage = fields.get("stage", "opinion")
+                    if fields.get("thread") != thread or stage not in (
+                            "opinion", "result", "peer_review", "peer_incomplete", "peer_blocked"):
+                        continue
+                    if stage in ("peer_incomplete", "peer_blocked"):
+                        text = "상호 검토 미완료 · " + text
+                    elif stage == "peer_review":
+                        if not member.app_id or not self.documents:
+                            continue
+                        group = fields.get("trigger")
+                        assignment = messages.get(group) if fits(TS, group) else None
+                        if (not assignment or assignment.get("edited") or assignment.get("hidden")
+                                or (assignment.get("thread_ts") or assignment["ts"]) != thread):
+                            continue
+                        human = (assignment.get("user") == user and not assignment.get("bot_id") and not slack_app(assignment))
+                        if not human and not self.trusted(assignment, binding):
+                            continue
+                        if papers is None:
+                            papers = self.documents.saved_papers(self.scope.slack["team_id"], channel, thread)
+                        text = peer_review_note(message, fields, role=member.role, thread=thread, papers=papers)
+                        if not text:
+                            continue
                 author = member.role
             elif (message.get("user") == user and not slack_app(message) and not message.get("bot_id")
                   and not re.match(r"^(결정|보류|수정|재개)\s+Q-|^회의 (상태|종합)$", text.strip(" `*_"))):
@@ -203,13 +293,13 @@ class LeadRecords:
         if any(other != version and entry["decision_ts"] == decision["decision_ts"]
                for other, entry in state["versions"].items()):
             raise Review("사용자 결정 원문이 이미 다른 버전에 기록됐습니다.")
-        if state.get("attempted_update") or state.get("creating"):
+        if state.get("attempted_update") or state.get("creating") or state.get("adding_managed"):
             # Finish the last attempted content before mixing a newly received version into it.
             save_managed_page(self.notion, key, state["title"], state["content"], state,
                               lambda: self.store.put("lead_meeting", key, state))
         state["versions"][version] = decision
         state["title"] = title
-        if int(version) == max(map(int, state["versions"])):
+        if not prior and int(version) == max(map(int, state["versions"])):
             state["notes"] = notes
         state["content"] = self.render(key, title, data, state["versions"], state.get("notes", []))
         save_managed_page(self.notion, key, title, state["content"], state,

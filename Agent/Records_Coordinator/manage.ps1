@@ -1,8 +1,12 @@
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('Install','Secrets','Check','Start','Status','Stop','Restart','Logs')]
+    [ValidateSet('Install','Secrets','Check','Start','Status','Stop','Restart','Logs','ApproveMeetingCatalog','RecoverMeeting')]
     [string]$Action,
-    [switch]$WorkspaceOnly
+    [switch]$WorkspaceOnly,
+    [string]$DataSourceId,
+    [string]$PreviousDataSourceId,
+    [string]$ThreadUrl,
+    [switch]$ConfirmAbsent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +19,9 @@ $StopFile = Join-Path $Runtime 'stop'
 $SlackFile = Join-Path $Runtime 'tokens.dpapi.json'
 $NotionFile = Join-Path $Runtime 'notion-token.dpapi'
 $AgentLog = Join-Path $Runtime 'agent.log'
-$TokenPatterns = [ordered]@{ RECORDS_SLACK_BOT_TOKEN='^xoxb-[A-Za-z0-9-]+$'; RECORDS_SLACK_APP_TOKEN='^xapp-[A-Za-z0-9-]+$' }
+$botFormat = '^xoxb-[A-Za-z0-9-]+$'
+$appFormat = '^xapp-[A-Za-z0-9-]+$'
+$TokenPatterns = [ordered]@{ RECORDS_SLACK_BOT_TOKEN=$botFormat; RECORDS_SLACK_APP_TOKEN=$appFormat }
 . (Join-Path $PSScriptRoot '../Common/GoogleCredential.ps1')
 
 function Read-SlackSecrets {
@@ -83,7 +89,7 @@ function Save-Secrets {
     } finally { $notion.Dispose() }
 }
 
-function With-Credentials([scriptblock]$Body) {
+function With-Credentials([scriptblock]$Body, [switch]$NotionOnly) {
     $names = @($TokenPatterns.Keys) + @('RECORDS_GOOGLE_PATH','RECORDS_NOTION_TOKEN')
     $previous = @{}
     try {
@@ -91,17 +97,21 @@ function With-Credentials([scriptblock]$Body) {
             $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
         }
-        $slack = Read-SlackSecrets
-        foreach ($key in $TokenPatterns.Keys) {
-            if ($slack -and $slack.$key) {
-                $secure = ConvertTo-SecureString -String $slack.$key
-                try { [Environment]::SetEnvironmentVariable($key, [Net.NetworkCredential]::new('', $secure).Password, 'Process') }
-                finally { $secure.Dispose() }
+        if (-not $NotionOnly) {
+            $slack = Read-SlackSecrets
+            foreach ($key in $TokenPatterns.Keys) {
+                if ($slack -and $slack.$key) {
+                    $secure = ConvertTo-SecureString -String $slack.$key
+                    try { [Environment]::SetEnvironmentVariable($key, [Net.NetworkCredential]::new('', $secure).Password, 'Process') }
+                    finally { $secure.Dispose() }
+                }
             }
         }
         if (-not $WorkspaceOnly) {
-            $google = Get-AgentGoogleCredentialPath -RuntimeDirectory $Runtime
-            if ($google) { [Environment]::SetEnvironmentVariable('RECORDS_GOOGLE_PATH', $google, 'Process') }
+            if (-not $NotionOnly) {
+                $google = Get-AgentGoogleCredentialPath -RuntimeDirectory $Runtime
+                if ($google) { [Environment]::SetEnvironmentVariable('RECORDS_GOOGLE_PATH', $google, 'Process') }
+            }
             if ([IO.File]::Exists($NotionFile)) {
                 $secure = ConvertTo-SecureString -String ([IO.File]::ReadAllText($NotionFile))
                 try { [Environment]::SetEnvironmentVariable('RECORDS_NOTION_TOKEN', [Net.NetworkCredential]::new('', $secure).Password, 'Process') }
@@ -169,6 +179,23 @@ switch ($Action) {
 }
 if (-not [IO.File]::Exists($Python)) { throw 'Run manage.ps1 -Action Install first.' }
 switch ($Action) {
+    { $_ -in @('ApproveMeetingCatalog','RecoverMeeting') } {
+        if ($WorkspaceOnly -or (Get-Worker)) { throw 'Stop the records worker before catalogue maintenance.' }
+        With-Credentials -NotionOnly -Body {
+            if ($Action -eq 'ApproveMeetingCatalog') {
+                if (-not $DataSourceId) { throw 'Specify the approved data source ID.' }
+                $arguments = @('-X','utf8',$Main,'approve-catalog','--data-source-id',$DataSourceId)
+                if ($PreviousDataSourceId) { $arguments += @('--previous-data-source-id',$PreviousDataSourceId) }
+            } else {
+                if (-not $ThreadUrl) { throw 'Specify the original Slack thread permalink.' }
+                $arguments = @('-X','utf8',$Main,'recover-meeting','--thread-url',$ThreadUrl)
+                if ($ConfirmAbsent) { $arguments += '--confirm-absent' }
+            }
+            & $Python @arguments
+            if ($LASTEXITCODE) { throw 'Catalogue maintenance needs attention.' }
+        }
+        return
+    }
     'Check' {
         if (Get-Worker) { throw 'Stop the worker before opening a Socket Mode connection for Check.' }
         With-Credentials {

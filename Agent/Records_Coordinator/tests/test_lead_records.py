@@ -8,7 +8,7 @@ import unittest
 
 from Agent.Common.slack_reply import slack_reply
 from Agent.Project_Lead.meeting_store import SCHEMA
-from Agent.Records_Coordinator.contracts import QUESTION, Review, Scope
+from Agent.Records_Coordinator.contracts import QUESTION, Review, Scope, Sender
 from Agent.Records_Coordinator.lead_approvals import LeadApprovals
 from Agent.Records_Coordinator.lead_records import REPLY, REQUEST
 from Agent.Records_Coordinator.meetings import permalink
@@ -203,6 +203,51 @@ class LeadRecordsTests(unittest.TestCase):
         self.assertNotIn("Q-9999-1", content)
         self.assertIn("v1 · 첫 선택", content.split("확정 결정\n", 1)[1])
         self.assertNotIn("검토해 보자", content.split("확정 결정\n", 1)[1])
+
+    def test_role_opinion_links_the_requested_edition_only_and_survives_a_revision(self):
+        self.scope = replace(self.scope, senders={**self.scope.senders,
+            "BCOACH": Sender("Project_Coach", app_id="ACOACH")})
+        self.restart()
+        shared = {"role": "Project_Coach", "agenda_id": AGENDA, "project_id": PROJECT,
+                  "thread_ts": ROOT, "request_id": "R-SAMPLE"}
+        page = "00000000-0000-0000-0000-000000000001"
+        url = "https://app.notion.com/p/" + page.replace("-", "")
+        request = {**shared, "sender_role": "Project_Lead", "recipient_app_id": "ACOACH",
+                   "pre_read": {"url": url, "page_id": page, "version": "v1"}}
+        self.slack.add({"ts": ts(3), "thread_ts": ROOT, "bot_id": "BLEAD", "app_id": "ALEAD",
+                        "metadata": {"event_type": "lead_meeting_role_request_v1", "event_payload": request}})
+        reply = {**shared, "pre_read_version": "v1", "pre_read_quote": "검토할 수 있는 시간은 삼십 분이다.",
+                 "conclusion": "첫 구간만 점검", "evidence": "가용 시간 삼십 분", "disagreement": "없음",
+                 "impact": "다음 구간은 후속 점검"}
+        self.approval_database(roles=("Records_Coordinator", "Project_Coach"))
+        self.slack.project_members = self.slack.project_members | {"UCOACH"}
+        with closing(sqlite3.connect(self.lead_db)) as db, db:
+            body = json.loads(db.execute("SELECT body FROM lead_projects").fetchone()[0])
+            body["verified"]["Project_Coach"] = {"app_id": "ACOACH", "bot_id": "BCOACH", "bot_user_id": "UCOACH"}
+            db.execute("UPDATE lead_projects SET body=?", (json.dumps(body),))
+            checked = {"link": permalink(CHANNEL, ts(4)), "pre_read_version": "v1",
+                       "pre_read_quote": reply["pre_read_quote"]}
+            db.execute("INSERT INTO lead_meetings(id,channel,thread,body) VALUES(?,?,?,?)",
+                       (AGENDA, CHANNEL, ROOT, json.dumps({"project": PROJECT, "results": {"Project_Coach": checked}})))
+        for stamp, version, quote in ((4, "v1", reply["pre_read_quote"]), (5, "다른개정", "변경 전 문구"),
+                                      (6, "v1", "읽은 본문에 없는 인용")):
+            self.slack.add({"ts": ts(stamp), "thread_ts": ROOT, "text": "코치 회신",
+                            "user": "UCOACH", "bot_id": "BCOACH", "app_id": "ACOACH", "metadata": {
+                                "event_type": "lead_meeting_role_reply_v1",
+                                "event_payload": {**reply, "pre_read_version": version, "pre_read_quote": quote}}})
+        first = self.add_handoff(1)
+        second = self.add_handoff(2, confirmed="수정한 범위", choice="직접 수정한 범위")
+        for event in (first, second, {**second, "event_id": "EvRepeated"}):
+            self.worker.intake(event)
+            self.assertTrue(self.worker.process())
+        content = next(iter(self.notion.pages.values()))[3]
+        self.assertEqual(content.count(f"<{url}|공용 사전자료 v1>"), 1)
+        self.assertIn("가용 시간 삼십 분", content)
+        self.assertIn("원문 근거 · 검토할 수 있는 시간은 삼십 분이다.", content)
+        self.assertEqual(content.count("자료 확인 대기"), 2)
+        self.assertNotIn("읽은 본문에 없는 인용", content)
+        self.assertIn("영향 · 다음 구간은 후속 점검", content)
+        self.assertEqual((1, 1, 2), (self.notion.creates, self.notion.updates, self.sheets.writes))
 
     def test_static_record_keeps_the_same_page_after_enabling_approvals(self):
         self.worker.intake(self.add_handoff(1))

@@ -1,5 +1,6 @@
 """Reconcile a per-thread Notion page and update its managed meeting record."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import re
 from urllib.error import HTTPError, URLError
@@ -53,50 +54,128 @@ def paragraph(text):
     return {"type": "paragraph", "paragraph": {"rich_text": segments}}
 
 
+def record_source(key):
+    channel, stamp = key.removeprefix("RC-").split("-", 1)
+    return f"https://app.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+
+
 def save_managed_page(notion, key, title, content, state, checkpoint):
     from .contracts import digest
 
-    page = notion.locate(key, title, state.get("page"))
+    api = notion.notion if isinstance(notion, DiscussionPage) else notion
+    bindings = getattr(api, "catalog_store", None)
+    # Both queues are serviced under the same worker lock. Persist the shared creation
+    # intent before POST so even a restart and an eventually consistent catalogue query
+    # cannot cause the other queue to create a second page for this thread.
+    source = notion.source if isinstance(notion, DiscussionPage) else record_source(key) if bindings else None
+    binding = (bindings.get("meeting_original", source) or {}) if bindings else {}
+    catalog = api.meeting_data_source_id if bindings else None
+    team = getattr(api, "meeting_team", None) or binding.get("team")
+    parent = api.parent if bindings else None
+    if binding.get("team") not in (None, team):
+        raise Review("회의 원문에 기록된 Slack 워크스페이스와 현재 연결이 다릅니다.")
+    if not binding.get("page") and (binding.get("catalog", catalog) != catalog
+                                    or binding.get("parent", parent) != parent):
+        raise Review("처음 접수한 저장 위치에서 미완료 회의록을 먼저 복구하세요.")
+    def remember(**values):
+        bindings.put("meeting_original", source, {"catalog": catalog, "team": team, "parent": parent, **values})
+    historical_page = None
+    if bindings and not binding and getattr(api, "original_history", None):
+        historical_page, creating = api.original_history(source)
+        if creating and not historical_page:
+            remember(creating=True)
+            binding = bindings.get("meeting_original", source)
+    saved = state.get("page") or binding.get("page")
+    if saved and historical_page and saved != historical_page:
+        raise Review("이전 작업자의 원본 페이지와 이번 작업의 저장 기록을 확인하세요.")
+    saved = saved or historical_page
+    if binding.get("page") and saved != binding["page"]:
+        raise Review("같은 Slack 원문에 저장된 회의록 페이지 ID가 서로 다릅니다.")
+    if bindings and saved and not binding.get("page"):
+        # Old lane-specific state may predate the shared binding. An already-split
+        # thread must be reconciled before pinning either page as the original.
+        prior = (find_meeting_section(api, title, source, None) if isinstance(notion, DiscussionPage)
+                 else notion.locate(key, title))
+        if prior and prior[0] != saved:
+            raise Review("같은 Slack 원문의 기존 기록과 저장된 페이지가 일치하지 않습니다.")
+    page = notion.locate(key, title, saved)
     if page:
         page_id, _, block, current = page
-        if state.get("page") and state["page"] != page_id:
+        if saved and saved != page_id:
             raise Review("회의록 페이지 ID가 이전 기록과 달라 확인이 필요합니다.")
-        if current != content:
+        if bindings and (binding.get("page") != page_id or binding.get("catalog") != catalog
+                         or binding.get("team") != team or binding.get("parent") != parent):
+            remember(page=page_id)
+        if block is None:
+            if state.get("written"):
+                raise Review("기존 관리 문단이 이동하거나 수정됐습니다. 같은 회의의 다른 자료는 보존했습니다.")
+            if (state.get("adding_managed") and not state.pop("absence_confirmed", None)
+                    and state.get("retry_managed") != digest(content)):
+                raise Uncertain("기존 회의록에 추가한 관리 문단의 저장 결과를 확인하고 있습니다.")
+            state.update(page=page_id, adding_managed=True)
+            state.pop("retry_managed", None)
+            checkpoint()
+            try:
+                notion.add_managed(page_id, content)
+            except (Review, RuntimeError) as error:
+                if not isinstance(error, Uncertain):
+                    state.pop("adding_managed", None)
+                    checkpoint()
+                raise
+        elif current != content:
             if digest(current) not in {state.get("written"), state.get("attempted_update")}:
                 raise Review("Notion의 관리 문단이 저장 이후 변경됐습니다. 기존 내용을 확인해 주세요.")
             state["attempted_update"] = digest(content)
             checkpoint()
             notion.update(block, content)
     else:
-        if state.get("page"):
+        if saved:
             raise Review("기존 Notion 회의록을 지정 위치에서 찾을 수 없습니다.")
-        if state.get("creating") and not state.get("absence_confirmed"):
+        if (state.get("creating") or binding.get("creating")) and not (
+                state.get("absence_confirmed") or binding.get("retry_authorized")):
             raise Uncertain("페이지 생성 결과를 확인 중입니다. Notion에 페이지가 없음을 확인한 뒤 재시도해 주세요.")
         state["creating"] = True
         state.pop("absence_confirmed", None)
         checkpoint()
+        if bindings:
+            remember(creating=True)
         try:
             created = notion.create(key, title, content)
             if created and created.get("id"):
                 state["page"] = created["id"]
+                if bindings:
+                    remember(page=created["id"])
                 checkpoint()
         except (Review, RuntimeError) as error:
             if not isinstance(error, Uncertain):
                 state["creating"] = False
+                if bindings:
+                    remember()
                 checkpoint()
             raise
-    verified = notion.locate(key, title, state.get("page"))
+    verified = notion.locate(key, title, state.get("page") or (page[0] if page else None))
     if not verified or verified[3] != content or (state.get("page") and state["page"] != verified[0]):
         raise Uncertain("Notion 저장 내용을 다시 확인해야 합니다.")
+    if bindings and binding.get("page") != verified[0]:
+        remember(page=verified[0])
     state.update(page=verified[0], url=verified[1], written=digest(content), creating=False)
+    state.pop("adding_managed", None)
+    state.pop("retry_managed", None)
     state.pop("attempted_update", None)
     checkpoint()
 
 
 class Notion:
-    def __init__(self, parent, token):
+    def __init__(self, parent, token, meeting_data_source_id=None):
         self.parent = str(UUID(parent))
         self.token = token
+        self.meeting_data_source_id = str(UUID(meeting_data_source_id)) if meeting_data_source_id else None
+        # Set only from a page whose approved catalogue and source property were read back.
+        self.catalog_page = None
+        self.catalog_blocks = set()
+        self.catalog_store = None
+        self.meeting_team = None
+        self.original_history = None
 
     def request(self, method, path, data=None):
         headers = {"Authorization": f"Bearer {self.token}", "Notion-Version": "2025-09-03",
@@ -123,6 +202,9 @@ class Notion:
     def check(self):
         self.request("GET", f"pages/{self.parent}")
         next(self.children(self.parent), None)
+        if self.meeting_data_source_id:
+            source = self.request("GET", f"data_sources/{self.meeting_data_source_id}")
+            verify_catalog_schema(source["properties"])
 
     def children(self, block_id):
         cursor = None
@@ -140,41 +222,156 @@ class Notion:
             cursor = current
 
     def locate(self, key, title=None, page_id=None):
-        if page_id:
-            candidates = [(page_id, True)]
-        else:
-            candidates = [(block["id"], block["child_page"]["title"].endswith(f" [{key}]"))
-                          for block in self.children(self.parent) if block["type"] == "child_page"
-                          and (block["child_page"]["title"] == title or block["child_page"]["title"].endswith(f" [{key}]"))]
-        channel, stamp = key.removeprefix("RC-").split("-", 1)
-        footer = f"\n회의 원문\nhttps://app.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
-        matches = []
-        for candidate, expected in candidates:
-            page = self.request("GET", f"pages/{candidate}")
-            if page.get("parent", {}).get("page_id") != self.parent or page.get("in_trash") or page.get("archived"):
-                raise Review("회의록 페이지가 지정된 상위 페이지 아래에 있는지 확인해 주세요.")
-            managed = []
-            for block in self.children(page["id"]):
-                if block["type"] == "paragraph":
-                    content = stored_text(block)
-                    if content.startswith(f"회의록 식별자 {key}\n") or content.endswith(footer):
-                        managed.append((page["id"], page["url"], block["id"], content))
-            if expected and not managed:
-                raise Review("회의록의 관리 문단이 이동하거나 수정되었습니다. 운영자가 확인해 주세요.")
-            matches.extend(managed)
-        if len(matches) > 1:
-            raise Review("같은 Slack 안건의 관리 본문이 여러 개입니다. 운영자가 확인해 주세요.")
-        return next(iter(matches), None)
+        return find_meeting_section(self, title, record_source(key), page_id, key=key)
 
     def create(self, key, title, content):
-        return self.request("POST", "pages", {
-            "parent": {"type": "page_id", "page_id": self.parent},
-            "properties": {"title": {"type": "title", "title": rich_text(title)}},
-            "children": [paragraph(content)],
-        })
+        return create_meeting_page(self, title, content)
 
     def update(self, block, content):
+        if block in self.catalog_blocks:
+            content = catalog_body(content)
         self.request("PATCH", f"blocks/{block}", paragraph(content))
+
+    def add_managed(self, page, content):
+        if page == self.catalog_page:
+            content = catalog_body(content)
+        self.request("PATCH", f"blocks/{page}/children", {"children": [paragraph(content)]})
+
+
+CATALOG_SELECTIONS = {"분류": ("회의록",), "일정 구분": ("회의",),
+                      "표시": ("운영 자료", "시험 자료"), "담당 에이전트": ("Records_Coordinator",)}
+
+
+def verify_catalog_schema(properties):
+    expected = {"자료명": "title", "회의·마감일": "date", "원본 URL": "url",
+                **dict.fromkeys(CATALOG_SELECTIONS, "select")}
+    for name, kind in expected.items():
+        prop = properties.get(name, {})
+        if prop.get("type") != kind:
+            raise Review(f"홈 자료 목록의 {name} 속성({kind})을 확인해 주세요.")
+        if kind == "select":
+            options = {item["name"] for item in prop[kind]["options"]}
+            if not options.issuperset(CATALOG_SELECTIONS[name]):
+                raise Review(f"홈 자료 목록의 {name} 선택 항목을 확인해 주세요.")
+
+
+def meeting_location(api, page):
+    if page.get("in_trash") or page.get("archived"):
+        return False
+    parent = page.get("parent", {})
+    catalog = getattr(api, "meeting_data_source_id", None)
+    return parent.get("page_id") == api.parent or bool(catalog and parent.get("data_source_id") == catalog)
+
+
+def meeting_candidates(api, title, source, legacy_key=None):
+    catalog = getattr(api, "meeting_data_source_id", None)
+    suffix = f" [{legacy_key}]" if legacy_key else None
+    for block in api.children(api.parent):
+        if block["type"] != "child_page":
+            continue
+        label = block["child_page"]["title"]
+        legacy = bool(suffix and label.endswith(suffix))
+        # The role's agenda title and the user's decision title can differ in either
+        # storage location. Only the exact source in a managed block identifies an original.
+        yield block["id"], legacy
+    if not catalog:
+        return
+    filters = [{"property": "원본 URL", "url": {"equals": source}}]
+    if title:
+        filters.append({"property": "자료명", "title": {"equals": title}})
+    if suffix:
+        filters.append({"property": "자료명", "title": {"ends_with": suffix}})
+    payload = {"page_size": 100, "filter": {"or": filters}}
+    while True:
+        response = api.request("POST", f"data_sources/{catalog}/query", payload)
+        for candidate in response["results"]:
+            if meeting_location(api, candidate):
+                yield candidate["id"], candidate["properties"].get("원본 URL", {}).get("url") == source
+        if not response.get("has_more"):
+            return
+        cursor = response.get("next_cursor")
+        if not cursor or cursor == payload.get("start_cursor"):
+            raise Review("홈 회의록 목록의 다음 페이지를 확인해 주세요.")
+        payload["start_cursor"] = cursor
+
+
+def find_meeting_section(api, title, source, page_id, *, key=None):
+    """A thread owns one page. Its role documents and decisions have independent managed blocks."""
+    footer = "\n회의 원문\n" + source
+    channel, digits = source.rsplit("/", 2)[-2:]
+    legacy_key = f"RC-{channel}-{digits[1:11]}.{digits[11:]}"
+    candidates = [(page_id, True)] if page_id else meeting_candidates(api, title, source, legacy_key)
+    if getattr(api, "meeting_data_source_id", None):
+        api.catalog_page = None
+        api.catalog_blocks.clear()
+    matches = []
+    for candidate, expected in candidates:
+        page = api.request("GET", f"pages/{candidate}")
+        if not meeting_location(api, page):
+            raise Review("회의록이 지정된 홈 자료 목록 또는 기존 보관 페이지에 있는지 확인해 주세요.")
+        in_catalog = (page.get("parent", {}).get("type") == "data_source_id" and
+                      page.get("properties", {}).get("원본 URL", {}).get("url") == source)
+        if in_catalog:
+            api.catalog_page = candidate
+        owned = []
+        sibling = False
+        for block in api.children(candidate):
+            if block["type"] != "paragraph":
+                continue
+            body = stored_text(block)
+            legacy = body.startswith(f"회의록 식별자 {legacy_key}\n")
+            is_paper = body.partition("\n")[0].endswith(" — 회의 자료와 회의록")
+            if not (legacy or is_paper or body.startswith(("핵심 요약\n", "확정 결정\n"))):
+                continue
+            if in_catalog and not legacy and "\n회의 원문\n" not in body:
+                # Keep the canonical wire representation for the existing digest and external-edit check.
+                body += "\n" + footer
+            if not legacy and not body.endswith(footer):
+                continue
+            if in_catalog:
+                api.catalog_blocks.add(block["id"])
+            if is_paper == (key is None):
+                owned.append((candidate, page["url"], block["id"], body))
+            else:
+                sibling = True
+        if len(owned) > 1:
+            raise Review("같은 회의록의 관리 문단이 여러 개여서 원본을 확인해야 합니다.")
+        if owned:
+            matches.extend(owned)
+        elif sibling:
+            matches.append((candidate, page["url"], None, None))
+        elif expected:
+            raise Review("회의록의 원문 또는 관리 문단이 변경됐습니다. 기존 페이지를 확인해 주세요.")
+    if len(matches) > 1:
+        raise Review("같은 Slack 원문에 연결된 회의록이 여러 개여서 원본을 확인해야 합니다.")
+    return next(iter(matches), None)
+
+
+def catalog_body(content):
+    # The source is already a clickable property. Restore it when reading to preserve existing signatures.
+    body, separator, _ = content.rpartition("\n\n회의 원문\n")
+    return body if separator else content
+
+
+def create_meeting_page(api, title, content):
+    parent = {"type": "page_id", "page_id": api.parent}
+    title_property = {"type": "title", "title": rich_text(title)}
+    properties = {"title": title_property}
+    catalog = getattr(api, "meeting_data_source_id", None)
+    if catalog:
+        # Every managed source ends with the Slack root permalink. Use its meeting time, not the save time.
+        stamp = re.search(r"\n회의 원문\nhttps://app\.slack\.com/archives/[CG][A-Z0-9]+/p([0-9]{10})[0-9]{6}\Z", content)
+        if not stamp:
+            raise Review("홈 회의록의 날짜를 정할 Slack 회의 원문을 확인해 주세요.")
+        when = datetime.fromtimestamp(int(stamp[1]), timezone(timedelta(hours=9)))
+        display = "시험 자료" if title.startswith(("[시험]", "[테스트]")) else "운영 자료"
+        parent = {"type": "data_source_id", "data_source_id": catalog}
+        properties = {"자료명": title_property, "회의·마감일": {"date": {"start": when.isoformat()}},
+                      "원본 URL": {"url": content.rsplit("\n", 1)[-1]},
+                      "분류": {"select": {"name": "회의록"}}, "표시": {"select": {"name": display}},
+                      "일정 구분": {"select": {"name": "회의"}}, "담당 에이전트": {"select": {"name": "Records_Coordinator"}}}
+        content = catalog_body(content)
+    return api.request("POST", "pages", {"parent": parent, "properties": properties, "children": [paragraph(content)]})
 
 
 class DiscussionPage:
@@ -184,31 +381,13 @@ class DiscussionPage:
         self.notion, self.title, self.source, self.state = notion, title, source, state
 
     def locate(self, key, title=None, page_id=None):
-        api = self.notion
-        candidates = [self.state["page"]] if self.state.get("page") else [
-            block["id"] for block in api.children(api.parent)
-            if block["type"] == "child_page" and block["child_page"]["title"] == self.title]
-        found = []
-        for page_id in candidates:
-            page = api.request("GET", f"pages/{page_id}")
-            if page.get("parent", {}).get("page_id") != api.parent or page.get("in_trash") or page.get("archived"):
-                continue
-            for block in api.children(page_id):
-                if "paragraph" not in block:
-                    continue
-                body = stored_text(block)
-                if body.endswith("\n회의 원문\n" + self.source):
-                    found.append((page_id, page["url"], block["id"], body))
-        if len(found) > 1:
-            raise Review("같은 회의 원문에 연결된 관리 본문이 여러 개입니다.")
-        return next(iter(found), None)
+        return find_meeting_section(self.notion, self.title, self.source, page_id or self.state.get("page"))
 
     def create(self, key, title, content):
-        result = self.notion.request("POST", "pages", {
-            "parent": {"type": "page_id", "page_id": self.notion.parent},
-            "properties": {"title": {"type": "title", "title": rich_text(title)}},
-            "children": [paragraph(content)]})
-        self.state["page"] = result["id"]
+        return create_meeting_page(self.notion, title, content)
 
     def update(self, block, content):
         self.notion.update(block, content)
+
+    def add_managed(self, page, content):
+        self.notion.add_managed(page, content)

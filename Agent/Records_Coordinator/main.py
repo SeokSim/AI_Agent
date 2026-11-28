@@ -18,6 +18,7 @@ from Agent.Records_Coordinator.codex_model import Model
 from Agent.Records_Coordinator.contracts import Scope, Review
 from Agent.Records_Coordinator.git_records import GitRecords
 from Agent.Records_Coordinator.lead_approvals import LeadApprovals
+from Agent.Records_Coordinator.meeting_catalog import approve_catalog, historical_original, recover_meeting, require_catalog
 from Agent.Records_Coordinator.notion import Notion
 from Agent.Records_Coordinator.sheets import Sheets
 from Agent.Records_Coordinator.slack_runtime import LOG, Slack, Worker, connect
@@ -38,7 +39,11 @@ def display_error(error):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Records_Coordinator Windows 작업자")
-    parser.add_argument("action", choices=["check", "serve", "status"])
+    parser.add_argument("action", choices=["check", "serve", "status", "approve-catalog", "recover-meeting"])
+    parser.add_argument("--data-source-id")
+    parser.add_argument("--previous-data-source-id")
+    parser.add_argument("--thread-url")
+    parser.add_argument("--confirm-absent", action="store_true")
     parser.add_argument("--codex")
     parser.add_argument("--workspace-only", action="store_true",
                         help="Slack의 공용 도구 요청을 처리합니다.")
@@ -90,13 +95,30 @@ def main(argv=None):
         "Git": lambda: git,
         "Sheets": lambda: Sheets(scope.spreadsheet, scope.tab,
                                   value("RECORDS_GOOGLE_PATH", "Sheets 서비스 계정 경로")),
-        "Notion": lambda: Notion(scope.notion_parent, value("RECORDS_NOTION_TOKEN", "Notion")),
+        "Notion": lambda: Notion(scope.notion_parent, value("RECORDS_NOTION_TOKEN", "Notion"),
+                                 scope.meeting_data_source_id),
         "Codex": lambda: Model(args.codex),
     }
     if args.workspace_only:
         checks = {key: checks[key] for key in ("Slack", "Codex")}
     try:
         with worker_lock(RUNTIME / "worker.lock"):
+            store = None if args.workspace_only else Store(RUNTIME / "state.sqlite3")
+            documents = ROOT / "Agent/Common/.runtime/meeting-documents.sqlite3"
+            if args.action in ("approve-catalog", "recover-meeting"):
+                if not store or not scope.approved:
+                    raise Review("승인된 정식 기록 모드에서 실행해 주세요.")
+                notion = checks["Notion"]()
+                notion.check()
+                if args.action == "approve-catalog":
+                    approve_catalog(scope, store, documents, args.data_source_id, args.previous_data_source_id)
+                    print("승인된 회의록 저장 대상을 확인했습니다.")
+                else:
+                    print(recover_meeting(scope, store, notion, documents, args.thread_url or "",
+                                          confirm_absent=args.confirm_absent))
+                return 0
+            if store:
+                require_catalog(scope, store)
             services = {}
             for name, factory in checks.items():
                 try:
@@ -114,8 +136,12 @@ def main(argv=None):
             if len(services) != len(checks):
                 return 1
             if args.action == "serve":
+                if store:
+                    services["Notion"].catalog_store = store
+                    services["Notion"].meeting_team = scope.slack["team_id"]
+                    services["Notion"].original_history = lambda url: historical_original(scope, store, documents, url)
                 worker = None if args.workspace_only else Worker(
-                    scope, Store(RUNTIME / "state.sqlite3"), services["Slack"], git,
+                    scope, store, services["Slack"], git,
                     services["Sheets"], services["Codex"], services["Notion"], approvals=approvals)
                 pid = RUNTIME / "worker.pid"
                 pid.write_text(str(os.getpid()), encoding="ascii")
