@@ -40,6 +40,10 @@ def identify(config):
     if not bot_token.startswith("xoxb-") or not app_token.startswith("xapp-"):
         raise ValueError("manage.ps1 -Action Secrets에서 코치 전용 토큰을 입력하세요.")
     client = WebClient(token=bot_token, timeout=15, retry_handlers=[])
+    return client, bot_token, app_token, verified_scope(client, config)
+
+
+def verified_scope(client, config):
     auth = client.auth_test()
     if not all(auth.get(key) for key in ("bot_id", "team_id", "user_id")):
         raise ValueError("봇 토큰에서 워크스페이스와 봇 사용자 ID를 확인할 수 없습니다.")
@@ -69,7 +73,7 @@ def identify(config):
         raise ValueError("#project-coach에 코치 봇과 지정 사용자를 초대하세요.")
     scope = {key: config[key] for key in ("app_id", "channel_id", "user_id")}
     scope.update(team_id=auth["team_id"], bot_user_id=auth["user_id"], bot_id=auth["bot_id"])
-    return client, bot_token, app_token, scope
+    return scope
 
 
 def progress(checkpoint, paused):
@@ -167,13 +171,15 @@ class Service:
         return True
 
 
-def connect(service, app_token, runtime, *, listening, role="Project_Coach", meeting_receiver=None):
+def connect(service, app_token, runtime, *, listening, role="Project_Coach", meeting_receiver=None, executable=None):
+    from Agent.Common.mention_meeting import MentionMeeting
     from Agent.Common.workspace_tools import WorkspaceTools
     from slack_sdk.socket_mode.response import SocketModeResponse
 
     if listening:
         service.store.bind(service.scope)
     workspace = WorkspaceTools(role, runtime, service.client, service.scope) if listening else None
+    mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable) if listening else None
     socket, hello, valid = socket_client(service.client, app_token, service.scope)
     wake = threading.Event()
 
@@ -183,7 +189,8 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
                 if not valid.is_set() or not listening:
                     return
                 if (not workspace.accept(request.payload)
-                        and not (meeting_receiver and meeting_receiver.receive(request.payload))):
+                        and not (meeting_receiver and meeting_receiver.receive(request.payload))
+                        and not mentions.accept(request.payload)):
                     service.receive(request.payload)
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
             wake.set()
@@ -205,7 +212,7 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
                 send_after = time.monotonic() + 1.05
                 continue
             if (not workspace.process_next() and not (meeting_receiver and meeting_receiver.process_next())
-                    and not service.process_next()):
+                    and not mentions.process_next() and not service.process_next()):
                 wake.wait(0.4)
                 wake.clear()
     finally:
@@ -268,7 +275,8 @@ def main():
                         from .meeting_receiver import MeetingReceiver
 
                         receiver = MeetingReceiver(store, client, scope, coach, section)
-                    connect(service, app_token, RUNTIME, listening=True, meeting_receiver=receiver)
+                    connect(service, app_token, RUNTIME, listening=True, meeting_receiver=receiver,
+                            executable=coach.binary)
                 finally:
                     pid.unlink(missing_ok=True)
     except (AnalysisError, ValueError) as error:
