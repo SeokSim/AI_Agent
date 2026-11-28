@@ -11,6 +11,9 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS lead_project_proposals (
     approval TEXT PRIMARY KEY, hub_thread TEXT NOT NULL, user_id TEXT NOT NULL, body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS lead_roster_dialogs (
+    thread TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS lead_projects (
     project TEXT PRIMARY KEY, team TEXT NOT NULL, name TEXT NOT NULL, channel TEXT UNIQUE,
     phase TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(team, name)
