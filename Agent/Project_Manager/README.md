@@ -13,14 +13,14 @@ Windows의 AI_Agent 폴더에서 Codex와 비공개 Slack 채널을 통해 프�
 
 ### Slack 앱 설치 및 토큰
 
-1. Slack 앱의 **App Manifest**에서 앱 ID와 앱·봇 표시 이름 `Project_Manager`를 확인합니다. 기존 앱이 있으면 해당 ID에서 표시 이름을 갱신합니다. 앱이 없는 워크스페이스에 처음 설치하는 경우에는 **Create New App → From an app manifest → 대상 워크스페이스 → JSON**에서 [slack-manifest.json](slack-manifest.json)을 붙여넣고 **Next → Create**를 선택합니다.
+1. 대상 워크스페이스의 앱 ID와 영문 이름 `Project_Manager`를 확인하고 기존 설치와 자격 증명을 재사용합니다. 새 전용 앱 설치를 요청받았고 같은 앱이 없을 때만 [공통 첫 설치 기준](../../파일_운영기준.md#신규-slack-앱의-첫-설치와-토큰-등록)과 [역할 매니페스트](slack-manifest.json)를 사용합니다. Project_Manager의 토큰은 역할 관리기가 Windows DPAPI로 보호하는 두 CLIXML 파일에 저장합니다.
 2. 미설치 상태이면 **Install App → Install to Workspace → Allow**를 선택합니다. 봇이 채널 멤버가 아니면 `#project-manager` 상단 채널 이름 → **Integrations → Apps → Add apps → Project_Manager → Add**를 선택합니다.
 3. 새 토큰이 필요한 경우 **OAuth & Permissions → Bot User OAuth Token**에서 `xoxb-` 토큰을 확인합니다. 앱 수준 토큰이 필요하면 **Basic Information → App-Level Tokens → Generate Token and Scopes → connections:write → Generate**에서 `xapp-` 토큰을 발급합니다. 아래 **Secrets** 명령의 첫째와 둘째 숨김 입력에 각각 붙여넣습니다. 이미 저장된 값은 Enter로 유지합니다.
 4. **Check**를 실행해 설치된 봇 멤버십과 Sheets 읽기를 확인한 뒤 **Start** 또는 **Restart**로 봇을 실행합니다. 지정 사용자가 비공개 채널에서 `자료 없이 프로젝트 등록 시작`을 새 메시지로 보내고, 봇 답변 아래 같은 스레드에 멘션 없이 이어서 답하면 실제 왕복을 확인할 수 있습니다.
 
 기존 설치에서 `자료 보관`을 활성화하려면 같은 앱의 **OAuth & Permissions → Scopes → Bot Token Scopes**에 `files:read`를 추가하고 **Reinstall to Workspace**에서 승인합니다. `Check`에서 현재 봇 토큰의 권한을 확인합니다. Slack이 봇 토큰을 바꾼 경우에는 그 값만 `Secrets`의 첫 입력으로 갱신합니다. [Slack 권한 변경과 재설치](https://docs.slack.dev/app-management/distribution/#when-is-a-reinstall-required)
 
-공용 자료 읽기·문서 도구의 권한과 이벤트는 [공용 문서 도구](../Common/WORKSPACE_TOOLS.md)를 따릅니다. 역할 매니페스트의 회의 관련 구독은 공용 설정이며, Project_Manager의 현재 요청 처리기는 지정 비공개 채널에서 지정 사용자가 보낸 메시지를 처리합니다. 회의 정정은 [회의 인계 절차](../Common/MEETING_WORKFLOW.md)에 따라 필요한 항목을 일반 프로젝트 정정 요청에 넣습니다.
+공식 프로젝트 등록·정정은 지정 사용자가 `#project-manager`에서 요청하고 같은 스레드에서 저장 제안을 확정하면 로컬 정리본과 운영 시트에 반영합니다. Notion 홈 자료 표의 상태·마감은 [공용 문서 도구](../Common/WORKSPACE_TOOLS.md)에 기존 행과 바꿀 항목을 지정해 갱신합니다. `#전체-회의`와 `#정책-기준`에서 Project_Manager를 멘션하면 같은 회의 스레드에서 자료를 검토하고 의견을 돌려줍니다. 회의에서 공식 기록을 정정하기로 했다면 프로젝트와 근거 자료, 확정 항목을 정정 요청에 담습니다. [회의 인계 절차](../Common/MEETING_WORKFLOW.md)
 
 ### Windows Python의 Google 인증
 
