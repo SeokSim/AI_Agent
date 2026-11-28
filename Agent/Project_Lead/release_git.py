@@ -24,6 +24,10 @@ class ReleaseError(RuntimeError):
     """A message suitable for the operator. Never include credentials or API responses."""
 
 
+class ReleaseUnavailable(ReleaseError):
+    """Temporary transport or remote service failure."""
+
+
 def checked_sha(value):
     if not isinstance(value, str) or not SHA.fullmatch(value) or value == ZERO:
         raise ReleaseError("배포 대상의 정확한 Git 커밋을 확인해 주세요.")
@@ -76,10 +80,11 @@ class ReleaseGit:
         try:
             result = subprocess.run(cmd, env=self.env, input=data or b"", capture_output=True, timeout=90)
         except (OSError, subprocess.TimeoutExpired):
-            raise ReleaseError("Git 실행 또는 원격 저장소 연결을 확인해 주세요.") from None
+            raise ReleaseUnavailable("Git 실행 또는 원격 저장소 연결을 확인해 주세요.") from None
         if result.returncode not in allow:
             operation = "credential" if "credential" in args else args[0]
-            raise ReleaseError(f"Git {operation} 작업이 중단되었습니다 (종료 코드 {result.returncode}).")
+            failure = ReleaseUnavailable if operation in ("fetch", "ls-remote") else ReleaseError
+            raise failure(f"Git {operation} 작업이 중단되었습니다 (종료 코드 {result.returncode}).")
         return result
 
     def _run(self, *args, data=None):
@@ -99,6 +104,26 @@ class ReleaseGit:
     def _api(self, method, number, payload=None):
         if type(number) is not int or number < 1 or number > 999999999:
             raise ReleaseError("유효한 PR 번호를 확인해 주세요.")
+        suffix = "/merge" if method == "PUT" else ""
+        return self._request(method, f"pulls/{number}{suffix}", payload)
+
+    def open_review_pr(self):
+        self._origin()
+        rows = self._request("GET", "pulls?state=open&base=main&head=SeokSim%3Acodex%2Frecords-review&per_page=2")
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise ReleaseError("열린 검토 PR을 하나로 특정할 수 없습니다.")
+        if not rows or rows[0].get("draft"):
+            return None
+        number = rows[0]["number"]
+        return number, self.inspect(number)
+
+    def actions_get(self, relative):
+        if not re.fullmatch(r"[a-zA-Z0-9_.%/?=&-]+", relative) or ".." in relative or relative.startswith("/"):
+            raise ReleaseError("시험 결과의 조회 경로를 확인해 주세요.")
+        self._origin()
+        return self._request("GET", "actions/" + relative)
+
+    def _request(self, method, route, payload=None):
         # Credential Manager returns the secret to this process only, never in argv or a log.
         # Reset any inherited helper list, then select the installed Windows manager.
         helper_setting = "credential.helper"
@@ -108,9 +133,7 @@ class ReleaseGit:
         token = creds.get(b"password", b"")
         if not token or b"\r" in token or b"\n" in token:
             raise ReleaseError("이 Windows 계정의 GitHub 저장소 인증을 확인해 주세요.")
-        url = f"https://api.github.com/repos/{REPOSITORY}/pulls/{number}"
-        if method == "PUT":
-            url += "/merge"
+        url = f"https://api.github.com/repos/{REPOSITORY}/{route}"
         request = Request(url, method=method, data=json.dumps(payload).encode() if payload is not None else None,
                           headers={"Authorization": "Bearer " + token.decode("ascii"),
                                    "Content-Type": "application/json", "Accept": "application/vnd.github+json",
@@ -119,9 +142,10 @@ class ReleaseGit:
             with build_opener(NoRedirect()).open(request, timeout=25) as reply:
                 return json.load(reply)
         except HTTPError as error:
-            raise ReleaseError(f"GitHub가 PR 요청을 처리하지 않았습니다 (HTTP {error.code}).") from None
+            failure = ReleaseUnavailable if error.code in (408, 429, 500, 502, 503, 504) else ReleaseError
+            raise failure(f"GitHub가 PR 요청을 처리하지 않았습니다 (HTTP {error.code}).") from None
         except (URLError, TimeoutError, OSError, ValueError):
-            raise ReleaseError("GitHub 응답을 확인할 수 없습니다. 원래 PR의 상태를 다시 확인해 주세요.") from None
+            raise ReleaseUnavailable("GitHub 응답을 확인할 수 없습니다. 원래 PR의 상태를 다시 확인해 주세요.") from None
 
     def inspect(self, pr_number):
         self._origin()
@@ -134,6 +158,7 @@ class ReleaseGit:
         if not merged and (info.get("state") != "open" or info.get("draft") or info.get("mergeable") is False):
             raise ReleaseError("PR이 병합 가능한 열린 검토 상태인지 확인해 주세요.")
         return {"head": checked_sha(head.get("sha")), "base": checked_sha(base.get("sha")),
+                "mergeable_state": info.get("mergeable_state"),
                 "state": info["state"], "merged": merged, "title": info.get("title") or f"PR #{pr_number}",
                 "updated_at": info["updated_at"],
                 "merge_sha": checked_sha(info.get("merge_commit_sha")) if merged else None}
@@ -220,6 +245,19 @@ class ReleaseGit:
         tree = checked_sha(self._run("merge-tree", "--write-tree", base, head).decode().splitlines()[0])
         self._plan(local, tree)
         self.prepared = (head, base)
+        return tree
+
+    def tested_tree(self, head, base):
+        tree = self.preflight(head, base)
+        if tree != self._ref(head + "^{tree}"):
+            raise ReleaseError("병합될 파일이 시험 대상과 다릅니다. 검토 브랜치에 최신 main을 반영해 주세요.")
+        return tree
+
+    def verify_merge_tree(self, merge_sha, base, head, tree):
+        self._fetch(review=False)
+        parents = self._run("rev-list", "-1", "--parents", checked_sha(merge_sha)).decode().split()
+        if parents != [merge_sha, checked_sha(base), checked_sha(head)] or self._ref(merge_sha + "^{tree}") != checked_sha(tree):
+            raise ReleaseError("실제 병합 부모 또는 파일이 시험한 버전과 다릅니다. Windows 반영을 보류합니다.")
 
     def merge(self, pr_number, head):
         checked_sha(head)

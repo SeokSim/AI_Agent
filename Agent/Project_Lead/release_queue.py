@@ -1,6 +1,7 @@
-"""Accept explicit owner requests and deliver the detached release worker's result."""
+"""Queue owner requests and eligible review PRs, and deliver their release results."""
 from contextlib import closing
 from datetime import datetime
+import html
 import json
 import logging
 import os
@@ -13,10 +14,12 @@ import time
 import uuid
 
 from Agent.Position_Analyst.slack_runtime import TS, single_instance
-from Agent.Project_Lead.release_git import ReleaseError, ReleaseGit
+from Agent.Project_Lead.release_git import ReleaseError, ReleaseGit, checked_sha
 
 
 ROOT = Path(__file__).resolve().parents[2]
+LIVE_QUEUE = Path(__file__).resolve().parent / ".runtime" / "releases.sqlite3"
+DISCOVERY_INTERVAL = 120
 LOG = logging.getLogger("project_lead")
 REQUEST = re.compile(
     r"PR[ \t]*#?[ \t]*(?P<pr>[1-9][0-9]{0,8})(?:번)?(?:을|를)?[ \t]+"
@@ -79,13 +82,21 @@ def release_request(payload, scope):
             scope["channel_id"], scope["user_id"], thread, ts)
 
 
-def launch_release(event_id):
+def launch_module(module, *args):
     env = {key: value for key, value in os.environ.items()
            if key not in {"LEAD_SLACK_BOT_TOKEN", "LEAD_SLACK_APP_TOKEN"}}
-    subprocess.Popen([sys.executable, "-B", "-m", "Agent.Project_Lead.release_worker", "--request", event_id],
+    subprocess.Popen([sys.executable, "-B", "-m", module, *args],
                      cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True,
                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+
+
+def launch_release(event_id):
+    launch_module("Agent.Project_Lead.release_worker", "--request", event_id)
+
+
+def launch_discovery():
+    launch_module("Agent.Project_Lead.release_auto", "--discover")
 
 
 class ReleaseQueue:
@@ -98,7 +109,11 @@ class ReleaseQueue:
                 state TEXT NOT NULL DEFAULT 'queued', launched REAL NOT NULL DEFAULT 0,
                 progress TEXT NOT NULL DEFAULT '{}', result TEXT, due REAL NOT NULL DEFAULT 0,
                 posted TEXT, UNIQUE(team,channel,ts))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS release_discovery (
+                team TEXT NOT NULL, app TEXT NOT NULL, channel TEXT NOT NULL, user TEXT NOT NULL,
+                due REAL NOT NULL, PRIMARY KEY(team,app,channel,user))""")
         self.next_check = 0
+        self.next_discovery = 0
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15)
@@ -136,6 +151,42 @@ class ReleaseQueue:
                 WHERE event_id=? AND state='pinning'""", (state, json.dumps(snapshot), result, event_id))
         return True
 
+    def auto_identity(self, scope, number, info, category=None):
+        if type(number) is not int or number < 1 or info.get("merged") is not False:
+            raise ValueError("자동 반영에는 열려 있는 PR이 필요합니다.")
+        head, base = checked_sha(info["head"]), checked_sha(info["base"])
+        parts = [*self.audience(scope), number, head, base]
+        if category is not None:
+            parts.append(category)
+        identity = json.dumps(parts, separators=(",", ":"))
+        prefix = "AutoHold" if category is not None else "Auto"
+        return prefix + uuid.uuid5(uuid.NAMESPACE_URL, identity).hex
+
+    def enqueue_auto(self, scope, number, info):
+        key = self.auto_identity(scope, number, info)
+        progress = {"automatic": True, "pinned_at_receipt": True, "head": info["head"], "base": info["base"]}
+        # Automatic reports have no source message. Use a distinct non-Slack key
+        # in the original timestamp column to coexist with older queue databases.
+        with closing(self.connect()) as db, db:
+            inserted = db.execute("""INSERT INTO releases(event_id,pr,team,app,channel,user,thread,ts,progress)
+                VALUES(?,?,?,?,?,?,'',?,?) ON CONFLICT(event_id) DO NOTHING""",
+                                  (key, number, *self.audience(scope), key, json.dumps(progress)))
+            return inserted.rowcount == 1
+
+    def report_hold(self, scope, number, info, category, reason):
+        """Announce each failed gate once. A later successful check can queue the same PR."""
+        if (not isinstance(category, str) or not category.strip() or len(category) > 80
+                or not isinstance(reason, str) or not reason.strip() or len(reason) > 2000):
+            raise ValueError("확인할 보류 항목과 사유가 필요합니다.")
+        key = self.auto_identity(scope, number, info, category)
+        result = (f"*[운영 반영 보류] PR #{number}*\n• *대상 커밋 :* `{info['head'][:12]}`\n"
+                  f"• *사유 :* {html.escape(reason, quote=False)}")
+        with closing(self.connect()) as db, db:
+            inserted = db.execute("""INSERT INTO releases(event_id,pr,team,app,channel,user,thread,ts,state,result)
+                VALUES(?,?,?,?,?,?,'',?,'ready',?) ON CONFLICT(event_id) DO NOTHING""",
+                                  (key, number, *self.audience(scope), key, result))
+            return inserted.rowcount == 1
+
     def get(self, event_id):
         with closing(self.connect()) as db:
             row = db.execute("SELECT * FROM releases WHERE event_id=?", (event_id,)).fetchone()
@@ -163,6 +214,32 @@ class ReleaseQueue:
         with closing(self.connect()) as db, db:
             db.execute("UPDATE releases SET state='ready',result=? WHERE event_id=? AND state='running'",
                        (result, event_id))
+
+    def defer(self, event_id, *, pending=False, now=None):
+        """Retry a gated automatic job in place, preserving its pinned pair and checkpoints."""
+        delays = (120, 300, 900)
+        now = time.time() if now is None else now
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT progress,due FROM releases WHERE event_id=? AND state='running'",
+                             (event_id,)).fetchone()
+            if not row or row["due"] > now:
+                return False
+            progress = json.loads(row["progress"])
+            attempts = progress.get("transient_retries", 0)
+            if (progress.get("automatic") is not True or progress.get("verified")
+                    or (not pending and attempts >= len(delays))):
+                return False
+            delay = DISCOVERY_INTERVAL
+            if not pending:
+                progress["transient_retries"] = attempts + 1
+                delay = delays[attempts]
+            # After Windows capture the remote merge may already have succeeded, even
+            # if its response was lost. Finish this deployment before starting another.
+            state = "running" if progress.get("windows") or progress.get("merge_sha") else "queued"
+            db.execute("UPDATE releases SET progress=?,state=?,due=? WHERE event_id=?",
+                       (json.dumps(progress, ensure_ascii=False), state, now + delay, event_id))
+        return True
 
     def report_completed(self, scope, pr, thread, source_ts, progress, result):
         """Queue a verified operator result for delivery only. It cannot start a deployment."""
@@ -192,21 +269,40 @@ class ReleaseQueue:
     def audience(scope):
         return (scope["team_id"], scope["app_id"], scope["channel_id"], scope["user_id"])
 
-    def dispatch(self, scope, *, launch=launch_release, now=None):
+    def discover_if_due(self, scope, now, discover):
+        if now < self.next_discovery:
+            return
+        audience = self.audience(scope)
+        with closing(self.connect()) as db, db:
+            reserved = db.execute("""INSERT INTO release_discovery(team,app,channel,user,due)
+                VALUES(?,?,?,?,?) ON CONFLICT(team,app,channel,user) DO UPDATE SET due=excluded.due
+                WHERE release_discovery.due<=?""", (*audience, now + DISCOVERY_INTERVAL, now))
+            row = db.execute("""SELECT due FROM release_discovery WHERE team=? AND app=? AND channel=? AND user=?""",
+                             audience).fetchone()
+        self.next_discovery = row["due"]
+        if reserved.rowcount:
+            try:
+                discover()
+            except OSError as error:
+                LOG.warning("자동 운영 반영 PR 조회 프로세스를 시작하지 못했습니다 (%s)", type(error).__name__)
+
+    def dispatch(self, scope, *, launch=launch_release, now=None, discover=None):
         now = time.time() if now is None else now
         if now < self.next_check:
             return False
         self.next_check = now + 2
+        if discover is not None or self.path.resolve() == LIVE_QUEUE:
+            self.discover_if_due(scope, now, discover or launch_discovery)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             # A terminated receiver may only release an unpinned request as a hold.
             db.execute("""UPDATE releases SET state='ready',due=0,result='운영 반영 보류 · PR #' || pr
                 || ' 접수 시 버전 조회가 중단됐습니다. 최신 변경을 확인하고 다시 요청해 주세요.'
                 WHERE state='pinning' AND due<=?""", (now,))
-            row = db.execute("""SELECT event_id,launched FROM releases
-                WHERE team=? AND app=? AND channel=? AND user=? AND state IN ('running','queued')
-                ORDER BY (state='running') DESC,rowid LIMIT 1""", self.audience(scope)).fetchone()
-            if not row or (row["launched"] and now - row["launched"] < 30):
+            row = db.execute("""SELECT event_id,launched,due FROM releases
+                WHERE team=? AND app=? AND channel=? AND user=? AND (state='running' OR (state='queued' AND due<=?))
+                ORDER BY (state='running') DESC,rowid LIMIT 1""", (*self.audience(scope), now)).fetchone()
+            if not row or row["due"] > now or (row["launched"] and now - row["launched"] < 30):
                 return False
             # The detached process owns this lock during deployment, including Lead's restart.
             try:
@@ -214,7 +310,7 @@ class ReleaseQueue:
                     pass
             except ValueError:
                 return False
-            db.execute("UPDATE releases SET state='running',launched=? WHERE event_id=?", (now, row["event_id"]))
+            db.execute("UPDATE releases SET state='running',launched=?,due=0 WHERE event_id=?", (now, row["event_id"]))
         try:
             launch(row["event_id"])
         except OSError:
@@ -226,17 +322,22 @@ class ReleaseQueue:
         cursor = None
         seen = set()
         while True:
-            page = client.conversations_replies(channel=row["channel"], ts=row["thread"],
-                                                include_all_metadata=True, limit=100, cursor=cursor)
+            params = dict(channel=row["channel"], include_all_metadata=True, limit=100, cursor=cursor)
+            if row["thread"]:
+                page = client.conversations_replies(ts=row["thread"], **params)
+            else:
+                page = client.conversations_history(**params)
             for msg in page["messages"]:
-                if (msg.get("bot_id") == scope["bot_id"] and msg.get("thread_ts") == row["thread"]
+                in_place = (msg.get("thread_ts") == row["thread"] if row["thread"]
+                            else msg.get("thread_ts") in (None, msg.get("ts")))
+                if (in_place and msg.get("bot_id") == scope["bot_id"]
                         and msg.get("metadata") == marker and re.fullmatch(TS, str(msg.get("ts")))):
                     return msg["ts"]
             cursor = (page.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
                 return None
             if cursor in seen:
-                raise ValueError("Slack 스레드 조회를 마치지 못했습니다.")
+                raise ValueError("Slack 결과 메시지 조회를 마치지 못했습니다.")
             seen.add(cursor)
 
     def deliver(self, client, scope, now):
@@ -253,10 +354,9 @@ class ReleaseQueue:
             ts = self.find_result(client, scope, row, marker) if row["state"] == "sending" else None
             if ts is None:
                 # This also recovers a process that stopped just before its first post.
-                # After an uncertain response, repeat only after reading the whole original
-                # thread with no receipt present, using the same Slack message identifier.
+                thread_arg = {"thread_ts": row["thread"]} if row["thread"] else {}
                 receipt = client.chat_postMessage(
-                    channel=row["channel"], thread_ts=row["thread"], metadata=marker,
+                    channel=row["channel"], **thread_arg, metadata=marker,
                     client_msg_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"release/{row['team']}/{row['event_id']}")),
                     unfurl_links=False, unfurl_media=False, link_names=False, mrkdwn=True, text=row["result"])
                 ts = receipt.get("ts") if receipt.get("channel") == row["channel"] else None

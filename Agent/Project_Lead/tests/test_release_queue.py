@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 from Agent.Position_Analyst.slack_runtime import single_instance
 from Agent.Project_Coach.slack_runtime import connect
-from Agent.Project_Lead.release_queue import ReleaseQueue
+from Agent.Project_Lead.release_git import ReleaseError
+from Agent.Project_Lead.release_queue import ReleaseQueue, launch_discovery
 
 
 SCOPE = {"team_id": "T100", "app_id": "A123", "user_id": "U333",
@@ -29,6 +30,150 @@ class QueueTests(unittest.TestCase):
         self.inspect = self.enterContext(patch("Agent.Project_Lead.release_queue.ReleaseGit")).return_value.inspect
         self.inspect.return_value = {"head": "a" * 40, "base": "b" * 40, "merged": False,
                                      "updated_at": "2026-11-29T00:00:00Z"}
+
+    def test_poll_starts_without_messages_and_throttle_survives_lead_restart(self):
+        discover, worker = Mock(), Mock()
+        with patch("Agent.Project_Lead.release_queue.LIVE_QUEUE", self.path), patch(
+                "Agent.Project_Lead.release_queue.launch_discovery", discover):
+            self.assertFalse(self.queue.dispatch(SCOPE, launch=worker, now=10))
+            other = ReleaseQueue(self.path)
+            self.assertFalse(other.dispatch(SCOPE, launch=worker, now=100))
+            discover.assert_called_once_with()
+            self.assertFalse(other.dispatch(SCOPE, launch=worker, now=130))
+            self.assertFalse(self.queue.dispatch(SCOPE, launch=worker, now=130))
+        self.assertEqual(discover.call_count, 2)
+        worker.assert_not_called()
+        self.inspect.assert_not_called()
+
+    def test_poll_launch_failure_preserves_manual_jobs_and_retry_interval(self):
+        self.queue.accept(envelope(), SCOPE)
+        bad_launch, worker = Mock(side_effect=OSError), Mock()
+        self.assertTrue(self.queue.dispatch(SCOPE, launch=worker, discover=bad_launch, now=100))
+        worker.assert_called_once_with("Ev1")
+        self.assertFalse(self.queue.dispatch(SCOPE, launch=worker, discover=bad_launch, now=108))
+        bad_launch.assert_called_once_with()
+
+    def test_discovery_process_has_fixed_module_and_no_lead_slack_secrets(self):
+        with patch.dict("os.environ", {"LEAD_SLACK_APP_TOKEN": "dummy-app", "LEAD_SLACK_BOT_TOKEN": "dummy-bot"}), patch(
+                "Agent.Project_Lead.release_queue.subprocess.Popen") as popen:
+            launch_discovery()
+        self.assertEqual(popen.call_args.args[0][1:], ["-B", "-m", "Agent.Project_Lead.release_auto", "--discover"])
+        self.assertNotIn("LEAD_SLACK_APP_TOKEN", popen.call_args.kwargs["env"])
+        self.assertNotIn("LEAD_SLACK_BOT_TOKEN", popen.call_args.kwargs["env"])
+
+    def test_auto_pins_exact_pair_and_repeated_discovery_keeps_terminal_state(self):
+        info = self.inspect.return_value
+        self.assertTrue(self.queue.enqueue_auto(SCOPE, 5, info))
+        restarted = ReleaseQueue(self.path)
+        self.assertFalse(restarted.enqueue_auto(SCOPE, 5, info))
+        worker = Mock()
+        self.assertTrue(restarted.dispatch(SCOPE, launch=worker, now=10))
+        key = worker.call_args.args[0]
+        self.assertRegex(key, "^Auto[0-9a-f]{32}$")
+        self.assertEqual(restarted.get(key)["progress"], {
+            "automatic": True, "pinned_at_receipt": True, "head": info["head"], "base": info["base"]})
+        restarted.finish(key, "보류")
+        self.assertFalse(restarted.enqueue_auto(SCOPE, 5, info))
+        self.assertEqual(restarted.get(key)["state"], "ready")
+        for change in ({"head": "d" * 40}, {"base": "c" * 40}):
+            self.assertTrue(restarted.enqueue_auto(SCOPE, 5, {**info, **change}))
+        with self.assertRaises(ReleaseError):
+            restarted.enqueue_auto(SCOPE, 5, {**info, "head": "main"})
+        with self.assertRaises(ValueError):
+            restarted.enqueue_auto(SCOPE, 5, {**info, "merged": True})
+
+    def test_auto_report_is_top_level_and_lost_slack_response_reconciles_channel(self):
+        self.queue.enqueue_auto(SCOPE, 5, self.inspect.return_value)
+        worker, client = Mock(), Mock()
+        self.queue.dispatch(SCOPE, launch=worker, now=1)
+        key = worker.call_args.args[0]
+        self.queue.finish(key, "자동 운영 반영 완료")
+        client.chat_postMessage.side_effect = OSError("lost response")
+        self.assertTrue(self.queue.deliver(client, SCOPE, 10))
+        post = client.chat_postMessage.call_args.kwargs
+        self.assertNotIn("thread_ts", post)
+        self.assertEqual(post["channel"], SCOPE["channel_id"])
+        stamp = "1900000000.000100"
+        matched = {"bot_id": SCOPE["bot_id"], "ts": stamp, "metadata": post["metadata"]}
+        client.conversations_history.side_effect = [
+            {"messages": [{**matched, "thread_ts": "1800000000.000001"}, {**matched, "bot_id": "other"}],
+             "response_metadata": {"next_cursor": "next"}},
+            {"messages": [{**matched, "metadata": {}}, matched]}]
+        restarted = ReleaseQueue(self.path)
+        self.assertTrue(restarted.deliver(client, SCOPE, 60))
+        self.assertEqual(restarted.get(key)["posted"], stamp)
+        self.assertEqual(restarted.get(key)["state"], "sent")
+        self.assertEqual(client.conversations_history.call_count, 2)
+        client.conversations_replies.assert_not_called()
+        client.chat_postMessage.assert_called_once()
+
+    def test_hold_reports_are_one_per_gate_and_do_not_block_later_success_on_the_same_commit(self):
+        info, worker, client = self.inspect.return_value, Mock(), Mock()
+        self.assertTrue(self.queue.report_hold(SCOPE, 5, info, "tests", "최종 커밋 시험 실패"))
+        reopened = ReleaseQueue(self.path)
+        self.assertFalse(reopened.report_hold(SCOPE, 5, info, "tests", "같은 확인 내용"))
+        self.assertFalse(reopened.dispatch(SCOPE, launch=worker, now=10))
+        worker.assert_not_called()
+        client.chat_postMessage.return_value = {"channel": SCOPE["channel_id"], "ts": "1900000000.000111"}
+        self.assertTrue(reopened.deliver(client, SCOPE, 12))
+        args = client.chat_postMessage.call_args.kwargs
+        self.assertNotIn("thread_ts", args)
+        self.assertIn("최종 커밋 시험 실패", args["text"])
+        report = args["metadata"]["event_payload"]["request"]
+        self.assertTrue(report.startswith("AutoHold"))
+        self.assertEqual(reopened.get(report)["state"], "sent")
+        self.assertTrue(reopened.report_hold(SCOPE, 5, info, "protected", "보호 승인 대기"))
+        self.assertTrue(reopened.enqueue_auto(SCOPE, 5, info))
+        self.assertTrue(reopened.dispatch(SCOPE, launch=worker, now=15))
+        self.assertNotEqual(worker.call_args.args[0], report)
+        self.assertEqual(reopened.get(worker.call_args.args[0])["progress"]["automatic"], True)
+
+    def test_bounded_post_merge_retry_precedes_newer_jobs_and_resumes_original_windows_checkpoint(self):
+        worker = Mock()
+        self.queue.enqueue_auto(SCOPE, 5, self.inspect.return_value)
+        self.queue.dispatch(SCOPE, launch=worker, now=1)
+        key = worker.call_args.args[0]
+        progress = self.queue.get(key)["progress"]
+        progress.update(merge_sha="c" * 40, windows={"finished": ["Project_Manager"]})
+        self.queue.checkpoint(key, progress)
+        self.assertTrue(self.queue.defer(key, now=10))
+        self.assertTrue(self.queue.enqueue_auto(SCOPE, 6, self.inspect.return_value))
+        reopened = ReleaseQueue(self.path)
+        self.assertFalse(reopened.dispatch(SCOPE, launch=worker, now=120))
+        self.assertTrue(reopened.dispatch(SCOPE, launch=worker, now=130))
+        self.assertEqual(worker.call_args.args, (key,))
+        self.assertEqual(reopened.get(key)["progress"]["windows"], progress["windows"])
+        self.assertTrue(reopened.defer(key, now=135))
+        self.assertTrue(reopened.dispatch(SCOPE, launch=worker, now=435))
+        self.assertTrue(reopened.defer(key, now=440))
+        self.assertTrue(reopened.dispatch(SCOPE, launch=worker, now=1340))
+        self.assertFalse(reopened.defer(key, now=1345))
+        reopened.finish(key, "운영 반영 보류")
+        self.assertTrue(reopened.dispatch(SCOPE, launch=worker, now=1350))
+        self.assertNotEqual(worker.call_args.args, (key,))
+
+    def test_pending_gate_yields_to_ready_work_without_using_transient_retry_budget(self):
+        info, worker = self.inspect.return_value, Mock()
+        self.queue.enqueue_auto(SCOPE, 5, info)
+        self.queue.dispatch(SCOPE, launch=worker, now=1)
+        waiting = worker.call_args.args[0]
+        self.assertTrue(self.queue.defer(waiting, pending=True, now=2))
+        self.assertEqual(self.queue.get(waiting)["state"], "queued")
+        self.queue.enqueue_auto(SCOPE, 5, {**info, "head": "c" * 40})
+        self.queue.dispatch(SCOPE, launch=worker, now=3)
+        other = worker.call_args.args[0]
+        self.assertNotEqual(waiting, other)
+        self.queue.finish(other, "처리")
+        for now in (122, 242, 362, 482, 602):
+            self.assertTrue(self.queue.dispatch(SCOPE, launch=worker, now=now))
+            self.assertEqual(worker.call_args.args[0], waiting)
+            self.assertTrue(self.queue.defer(waiting, pending=True, now=now))
+        self.assertTrue(self.queue.dispatch(SCOPE, launch=worker, now=722))
+        self.assertTrue(self.queue.defer(waiting, now=722))
+        self.assertEqual(self.queue.get(waiting)["progress"]["transient_retries"], 1)
+        self.queue.accept(envelope(), SCOPE)
+        self.assertTrue(self.queue.dispatch(SCOPE, launch=worker, now=725))
+        self.assertFalse(self.queue.defer("Ev1", pending=True, now=726))
 
     def test_external_verified_report_delivers_once_and_cannot_dispatch(self):
         from Agent.Project_Lead.release_windows import ROLES
