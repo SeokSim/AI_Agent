@@ -5,7 +5,8 @@ from unittest.mock import Mock, patch
 
 from Agent.Common.publish_code_change import publish
 from Agent.Common.slack_reply import slack_reply, title_link
-from Agent.Common.workspace_tools import APPS, UNCERTAIN, WorkspaceTools, codex_args, managed_sheet_write_notice, run_codex
+from Agent.Common.workspace_tools import (APPS, UNCERTAIN, WorkspaceTools, codex_args, managed_sheet_write_notice,
+                                          meeting_writing_guide, run_codex)
 
 
 class WorkspaceToolsTests(unittest.TestCase):
@@ -68,20 +69,40 @@ class WorkspaceToolsTests(unittest.TestCase):
                 self.assertNotIn(tool, app)
 
     def test_named_managed_sheet_id_never_starts_a_write_tool(self):
+        project_sheet = "managed-project-sheet-001"
         for role, section, identifier in (
-            ("Project_Manager", "google", "managed-project-sheet-001"),
+            ("Project_Manager", "google", project_sheet),
             ("Records_Coordinator", "records", "managed-records-sheet-001"),
         ):
             directory = self.runtime / role
             directory.mkdir()
             (directory / "settings.toml").write_text(f'[{section}]\nspreadsheet_id = "{identifier}"\n', encoding="utf-8")
         with patch("Agent.Common.workspace_tools.ROOT", self.runtime), patch("subprocess.run") as execute:
-            url = "https://docs.google.com/spreadsheets/d/managed-project-sheet-001/edit#gid=0"
+            url = f"https://docs.google.com/spreadsheets/d/{project_sheet}/edit#gid=0"
             self.assertIn("Project_Manager", run_codex("Project_Lead", f"{url}에서 행 수정", [], True))
             self.assertIn("Records_Coordinator", run_codex("Project_Manager", "managed-records-sheet-001에 쓰기", [], True))
             self.assertIsNone(managed_sheet_write_notice("https://docs.google.com/spreadsheets/d/other-sheet/edit"))
             self.assertIsNone(managed_sheet_write_notice("managed-project-sheet-001-extra"))
             execute.assert_not_called()
+
+    def test_workspace_document_uses_common_guide_only_for_notion_writes(self):
+        guide = meeting_writing_guide()
+        self.assertIn("판단 근거", guide)
+        self.assertNotIn("## 상설 채널에서 의견 나누기", guide)
+        cases = [("노션에 회의 정리를 작성해 주세요.", True, True),
+                 ("Notion에 회의 정리를 작성해 주세요.", True, True),
+                 ("Notion 회의 기록을 조회해 주세요.", False, False),
+                 ("Google Docs에 업무 문서를 작성해 주세요.", True, False)]
+        with patch("Agent.Common.workspace_tools.shutil.which", return_value="codex.exe"), \
+                patch("Agent.Common.workspace_tools.subprocess.run", return_value=Mock(returncode=0, stdout="")) as execute:
+            for request, write, enabled in cases:
+                with self.subTest(request=request):
+                    run_codex("Project_Lead", request, [], write)
+                    prompt = execute.call_args.kwargs["input"]
+                    self.assertEqual(guide in prompt, enabled)
+                    if enabled:
+                        self.assertIn("사용자가 지정한 형식과 역할의 전용 서식", prompt)
+                        self.assertIn("현재 요청의 저장 대상이 Notion이고", prompt)
 
     def test_conversation_reads_the_request_channel_and_thread(self):
         self.client.conversations_replies.return_value = {"messages": [{"ts": "older", "text": "evidence"}]}

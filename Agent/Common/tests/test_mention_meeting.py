@@ -3,15 +3,18 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from Agent.Common.mention_meeting import MentionMeeting, mentions
+from Agent.Common.mention_meeting import MentionMeeting, mentions, opinion, structured
 from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import write_paper
+from Agent.Common.workspace_tools import meeting_writing_guide
 from Agent.Records_Coordinator.contracts import Uncertain, digest
 from Agent.Records_Coordinator.meetings import permalink
 from Agent.Records_Coordinator.notion import stored_text
+from Agent.Records_Coordinator.storage import Store
 
 
 LEAD = {"app_id": "A1", "bot_id": "B1", "bot_user_id": "U1"}
@@ -21,6 +24,21 @@ HUMAN = "U99"
 ROOT = "1795839240.100000"
 SECOND = "1795839241.200000"
 THIRD = "1795839242.300000"
+
+
+class MeetingWritingPromptTest(unittest.TestCase):
+    def test_document_generation_receives_guide_but_conversation_does_not(self):
+        result = {"reply": "의견", "ask_role": "", "question": "", "mode": "chat"}
+        event = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(result)}})
+        guide = meeting_writing_guide()
+        self.assertIn("다음 행동", guide)
+        with TemporaryDirectory() as runtime, patch("Agent.Common.mention_meeting.Model") as model:
+            runner = model.return_value.run
+            runner.return_value = SimpleNamespace(returncode=0, stdout=event)
+            structured("Project_Lead", "근거 문서를 작성해 주세요.", {}, {"required": ["reply"]}, runtime=runtime)
+            self.assertIn(guide, runner.call_args.kwargs["prompt"])
+            opinion("Project_Lead", [], [], False, runtime)
+            self.assertNotIn(guide, runner.call_args.kwargs["prompt"])
 
 
 class Slack:
@@ -55,39 +73,49 @@ class MemoryNotion:
     def __init__(self):
         self.pages = {}
         self.sections = {}
+        self.parents = {}
         self.lose_create = False
         self.lose_append = False
+        self.lose_paper = False
 
     def children(self, parent):
+        child_pages = [{"id": key, "type": "child_page", "child_page": {"title": title}}
+                       for key, (title, _) in self.pages.items() if self.parents.get(key, self.parent) == parent]
         if parent == self.parent:
-            return [{"id": key, "type": "child_page", "child_page": {"title": title}}
-                    for key, (title, _) in self.pages.items()]
+            return child_pages
         main = {"id": parent, "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": self.pages[parent][1]}]}}
-        return [main, *self.sections[parent]]
+        return [main, *self.sections[parent], *child_pages]
+
+    @staticmethod
+    def readable(block, key):
+        block = json.loads(json.dumps(block))
+        block["id"] = key
+        for span in block["paragraph"]["rich_text"]:
+            span["plain_text"] = span["text"]["content"]
+        return block
 
     def request(self, method, path, data=None):
         if method == "GET":
             key = path.split("/")[-1]
-            return {"id": key, "url": "https://www.notion.so/" + key, "parent": {"page_id": self.parent}}
+            return {"id": key, "url": "https://www.notion.so/" + key,
+                    "parent": {"page_id": self.parents.get(key, self.parent)}}
         if method == "PATCH" and path.endswith("/children"):
             page = path.split("/")[1]
             for block in data["children"]:
-                block = json.loads(json.dumps(block))
-                block["id"] = f"{1000 + len(self.sections[page]):032x}"
-                for span in block["paragraph"]["rich_text"]:
-                    span["plain_text"] = span["text"]["content"]
+                block = self.readable(block, f"{1000 + len(self.sections[page]):032x}")
                 self.sections[page].append(block)
             if self.lose_append:
                 self.lose_append = False
                 raise Uncertain("문단 추가 응답 유실")
             return {"results": self.sections[page][-1:]}
         key = f"{len(self.pages) + 1:032x}"
+        self.parents[key] = data["parent"]["page_id"]
         title = data["properties"]["title"]["title"][0]["text"]["content"]
-        text = "".join(x["text"]["content"] for x in data["children"][0]["paragraph"]["rich_text"])
-        self.pages[key] = (title, text)
-        self.sections[key] = []
-        if self.lose_create:
-            self.lose_create = False
+        blocks = [self.readable(block, f"{1000 + i:032x}") for i, block in enumerate(data["children"])]
+        self.pages[key] = (title, stored_text(blocks[0]))
+        self.sections[key] = blocks[1:]
+        if self.lose_create or (self.lose_paper and self.parents[key] != self.parent):
+            self.lose_create = self.lose_paper = False
             raise Uncertain("응답 유실")
         return {"id": key}
 
@@ -173,16 +201,16 @@ class MeetingTest(unittest.TestCase):
             db.execute("UPDATE submissions SET due=0")
         self.assertTrue(self.documents.publish("T1", notion, lambda _: True))
         page = next(iter(notion.pages))
-        self.assertIn("나중에 찾습니다", stored_text(notion.sections[page][0]))
+        paper, = [key for key in notion.pages if notion.parents[key] == page]
+        self.assertIn("나중에 찾습니다", stored_text(notion.sections[paper][0]))
         self.pump(engine)
         engine.accept(event)
         self.pump(self.engine())
         self.assertEqual(len(self.client.posts), 2)
-        self.assertIn("https://www.notion.so/", self.client.posts[-1]["text"])
-        self.assertIn("#" + notion.sections[page][0]["id"], self.client.posts[-1]["text"])
+        self.assertIn("https://app.notion.com/p/" + paper, self.client.posts[-1]["text"])
         self.assertTrue(self.client.posts[-1]["text"].startswith("[기록 완료]"))
         self.assertEqual(self.client.posts[-1]["metadata"]["event_payload"]["stage"], "result")
-        self.assertEqual(len(notion.pages), 1)
+        self.assertEqual(len(notion.pages), 2)
 
     def test_close_after_many_speakers_updates_the_same_page_and_preserves_notes(self):
         engine = self.engine()
@@ -228,6 +256,91 @@ class MeetingTest(unittest.TestCase):
         self.assertEqual(notion.sections[page][0], note)
         self.assertNotEqual(queue.receipt(first)["url"], queue.receipt(second)["url"])
         self.assertEqual(notion.pages[page][1].count("slack.com/archives"), 1)
+
+    def test_standalone_role_pages_recover_without_duplicates_and_keep_legacy_anchor(self):
+        notion = MemoryNotion()
+        reference = "https://app.notion.com/p/" + format(1, "032x")
+        doc = {"kind": "material", "topic": "인계 시점", "heading": "출처 대조",
+               "summary": "승인 범위를 먼저 확인합니다.",
+               "body": "사전자료와 비교했습니다.\n\n추가로 필요한 자료\n실제 기한\n\n근거\n"
+                       f"<{reference}|승인 기준> — 권한 확인",
+               "missing": "실제 기한"}
+        old = self.documents.submit("T1", "C1", ROOT, ROOT, "Project_Lead", "scope", doc)
+        self.documents.publish("T1", notion, lambda _: True)
+        old_url = self.documents.receipt(old)["url"]
+        self.assertIn("#", old_url)
+        root = self.documents.source_page("T1", "C1", ROOT)
+        notion.lose_paper = True
+        current = {**doc, "project": "현장 교육"}
+        key = self.documents.submit("T1", "C1", ROOT, SECOND, "Policy_Manager", "scope", current)
+        self.documents.publish("T1", notion, lambda _: True)
+        self.assertEqual(len(notion.pages), 2)
+        self.assertEqual(self.documents.receipt(key)["state"], "pending")
+        queue = MeetingDocuments(self.documents.path)
+        with queue.db() as db:
+            db.execute("UPDATE submissions SET due=0")
+        queue.publish("T1", notion, lambda _: True)
+        self.assertEqual(queue.submit("T1", "C1", ROOT, SECOND, "Policy_Manager", "scope", current), key)
+        self.assertFalse(queue.publish("T1", notion, lambda _: True))
+        other = queue.submit("T1", "C1", ROOT, SECOND, "Project_Coach", "scope", current)
+        queue.publish("T1", notion, lambda _: True)
+        self.assertEqual(len(notion.pages), 3)
+        papers = queue.saved_papers("T1", "C1", ROOT)
+        self.assertEqual({item["id"] for item in papers}, {key, other})
+        self.assertEqual(len({item["url"] for item in papers}), 2)
+        self.assertEqual(queue.saved_papers("T1", "C2", ROOT), [])
+        for paper in papers:
+            child = paper["url"].rsplit("/", 1)[1]
+            self.assertEqual(notion.parents[child], root)
+            self.assertIn(paper["url"], notion.pages[root][1])
+            blocks = "\n".join(stored_text(b) for b in notion.children(child))
+            for field in ("현장 교육", "인계 시점", paper["role"], "사전자료와 비교", "승인 기준", "실제 기한"):
+                self.assertIn(field, blocks)
+        self.assertEqual(queue.receipt(old)["url"], old_url)
+        self.assertIn(current["summary"], notion.pages[root][1])
+
+    def test_late_submissions_show_their_date_and_only_same_meeting_confirmations(self):
+        notion = MemoryNotion()
+        records = Store(self.dir / "records.sqlite3")
+        doc = dict(kind="material", topic="점검 범위", heading="근거와 검토", body="현장을 확인했다.")
+        def submit(trigger, role):
+            return self.documents.submit("T1", "C1", ROOT, trigger, role, "scope", doc)
+        def publish():
+            return self.documents.publish("T1", notion, lambda _: True, records=records)
+        old = submit(ROOT, "Project_Lead")
+        # A pre-upgrade submission has only the Slack request time.
+        with self.documents.db() as db:
+            db.execute("UPDATE submissions SET document=json_remove(document,'$.submitted_at') WHERE id=?", (old,))
+        publish()
+        page = next(iter(notion.pages))
+        old_url = self.documents.receipt(old)["url"]
+        stored = dict(page=page, content="기록된 결정", written=digest("기록된 결정"),
+                      versions={"1": {"decision_ts": THIRD}})
+        records.put("lead_meeting", "RC-C2-" + ROOT, stored)
+        # Same source time on another channel is insufficient to classify this submission.
+        late = submit(SECOND, "Policy_Manager")
+        submit(SECOND, "Policy_Manager")
+        with self.documents.db() as db:
+            stamped = db.execute("SELECT document FROM submissions WHERE id=?", (late,)).fetchone()[0]
+            db.execute("UPDATE submissions SET document=json_set(document,'$.submitted_at',?) WHERE id=?",
+                       ("1795839243.400000", late))
+        self.assertTrue(json.loads(stamped)["submitted_at"])
+        publish()
+        self.assertNotIn("후속 검토", notion.pages[page][1])
+        self.assertIn("KST 자료 요청", notion.pages[page][1])
+        self.assertIn("KST 제출", notion.pages[page][1])
+        late_url = self.documents.receipt(late)["url"]
+        records.put("lead_meeting", "RC-C1-" + ROOT, stored)
+        # The request preceded the decision. Its verified material entered the queue afterwards.
+        coach = submit(THIRD, "Project_Coach")
+        with self.documents.db() as db:
+            db.execute("UPDATE submissions SET document=json_set(document,'$.submitted_at',?) WHERE id=?",
+                       ("1795839244.400000", coach))
+        publish()
+        self.assertEqual(notion.pages[page][1].count("후속 검토 제출"), 2)
+        self.assertEqual((old_url, late_url), (self.documents.receipt(old)["url"], self.documents.receipt(late)["url"]))
+        self.assertEqual((len(notion.pages), len(notion.sections[page])), (1, 3))
+        self.assertFalse(publish())
 
     def test_existing_one_block_page_migrates_old_evidence_only_after_prior_text_is_verified(self):
         notion = MemoryNotion()

@@ -61,3 +61,26 @@ class MeetingMaterialTest(unittest.TestCase):
         self.assertEqual(notion_page_document(process, "doc"), ("인계 운영 기준", "검토 본문"))
         self.assertEqual(notion_page_text(process, "doc"), "검토 본문")
         self.assertIsNone(notion_page_document(process, "다른 문서"))
+
+    def test_database_row_fetch_reads_only_the_page_body(self):
+        body = "검토 의견<br />근거와 참고 자료"
+        page = {"id": "doc", "metadata": {"type": "page"}, "title": "회의록",
+                "text": "<page>\n<content>\n" + body + "\n</content>\n</page>\n\n"
+                        '<parent-data-source-schema url="https://example.com/test-schema">\n'
+                        "DB 속성 설명\n</parent-data-source-schema>"}
+        item = {"type": "mcp_tool_call", "server": "codex_apps", "tool": "notion.fetch", "status": "completed",
+                "arguments": {"id": "doc"}}
+
+        def read(result):
+            event = {"type": "item.completed", "item": {**item, "result": result}}
+            return notion_page_document(SimpleNamespace(returncode=0, stdout=json.dumps(event)), "doc")
+
+        for result in ({"structured_content": page}, {"structuredContent": page},
+                       {"content": [{"type": "text", "text": json.dumps(page)}]}):
+            with self.subTest(format=next(iter(result))):
+                self.assertEqual(read(result), ("회의록", body))
+        for changes in ({"id": "other"}, {"truncated": True}, {"unknown_block_count": 1},
+                        {"unknown_block_ids": ["missing"]}, {"text": page["text"] + "\nunexpected trailer"}):
+            with self.subTest(changes=changes):
+                self.assertIsNone(read({"structured_content": {**page, **changes}}))
+        self.assertIsNone(read({"isError": True, "structured_content": page}))

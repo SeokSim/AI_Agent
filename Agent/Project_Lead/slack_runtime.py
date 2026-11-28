@@ -165,6 +165,7 @@ def main(argv=None):
                 model.login()
                 meetings = None
                 if args.command == "serve":
+                    from Agent.Common.meeting_documents import MeetingDocuments
                     from Agent.Common.mention_meeting import registered_roles
 
                     store.bind(scope)
@@ -173,7 +174,7 @@ def main(argv=None):
                     settings = tomllib.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
                     directory = registered_roles(scope["team_id"], scope["user_id"])
                     meetings = Meetings(store, client, scope, model, settings.get("meeting_roles", {}),
-                                        directory_roles=directory)
+                                        directory_roles=directory, documents=MeetingDocuments())
                     meetings.recover()
                 service = Service(store, client, scope, model, meetings)
                 connect(service, token, RUNTIME, listening=args.command == "serve", role="Project_Lead",

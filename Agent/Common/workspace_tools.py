@@ -105,10 +105,22 @@ def notion_page_document(process, page_id):
                     or item.get("status") != "completed" or item.get("error")
                     or item["arguments"].get("id") != page_id):
                 continue
-            page = item["result"]["structured_content"]
-            if page["id"] != page_id or page["metadata"]["type"] != "page" or page.get("truncated"):
+            result = item["result"]
+            if result.get("isError") or result.get("is_error"):
                 continue
-            content = re.search(r"(?:^|\n)<content>\s*\n(.*?)\n</content>\s*\n</page>\s*$", page["text"], re.DOTALL)
+            page = result.get("structured_content", result.get("structuredContent"))
+            if page is None:
+                blocks = result.get("content", [])
+                if len(blocks) != 1 or blocks[0].get("type") != "text":
+                    continue
+                page = json.loads(blocks[0]["text"])
+            if (page["id"] != page_id or page["metadata"]["type"] != "page" or page.get("truncated")
+                    or page.get("unknown_block_count") or page.get("unknown_block_ids")):
+                continue
+            # Database rows include their parent schema after the page. Only the page body is evidence.
+            content = re.search(r"(?:^|\n)<content>[ \t]*\n(.*?)\n</content>\s*\n</page>\s*"
+                                r"(?:<parent-data-source-schema\b[^>]*>.*?</parent-data-source-schema>\s*)?\Z",
+                                page["text"], re.DOTALL)
             if content and 0 < len(content[1].strip()) <= 100_000:
                 body = re.sub(r"\\([\\`*_{}\[\]()#+.!|>\-])", r"\1", content[1]).strip()
                 name = page.get("title")
@@ -123,6 +135,12 @@ def notion_page_text(process, page_id):
     return document[1] if document else None
 
 
+def meeting_writing_guide():
+    workflow = (ROOT / "Common" / "MEETING_WORKFLOW.md").read_text(encoding="utf-8")
+    _, _, writing = workflow.partition("\n## 홈과 회의록 작성 기준\n")
+    return writing.split("\n## ", 1)[0].strip()
+
+
 def run_codex(role, request, materials, write):
     if write and (notice := managed_sheet_write_notice(request)):
         return notice
@@ -132,6 +150,12 @@ def run_codex(role, request, materials, write):
     instructions = (ROOT / role / "OPERATIONS.md").read_text(encoding="utf-8-sig")
     mode = ("현재 사용자가 요청한 생성·편집만 처리한다. 기존 문서를 고칠 때 대상이 모호하면 확인한다."
             if write else "읽기 전용이다. 조회 범위와 근거를 명시한다.")
+    if write and re.search(r"(?<![a-z0-9])notion(?![a-z0-9])|노션", request, re.IGNORECASE):
+        instructions += ("\n\nNotion 공통 작성 기준\n"
+                         "현재 요청의 저장 대상이 Notion이고 일반 회의·업무 기록을 쓰는 경우에만 아래 기준을 사용한다. "
+                         "사용자가 지정한 형식과 역할의 전용 서식을 적용하고, 수정 요청에서는 지정 범위만 바꾼다. "
+                         "이 작성 기준으로 별도 페이지 생성, 이력 등록 또는 다른 서비스 쓰기를 시작할 권한이 생기지 않는다.\n"
+                         + meeting_writing_guide())
     prompt = (
         f"당신은 {role}다. 역할 지침에 맞춰 Google Drive·Docs·Sheets·Slides 또는 Notion 도구를 "
         "사용하는 요청에 한국어로 답한다. 실제 도구 성공과 결과를 확인한다. "

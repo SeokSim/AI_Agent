@@ -2,12 +2,19 @@
 
 import json
 import logging
+from functools import partial
+from pathlib import Path
 import re
 import time
 
 from slack_sdk.errors import SlackApiError
 
-from Agent.Common.slack_reply import slack_reply
+from Agent.Common.formal_meeting_papers import opinion_document, unversioned_paper, valid_request, verify_shared_papers
+from Agent.Common.meeting_documents import MeetingDocuments
+from Agent.Common.meeting_material import MissingMaterial
+from Agent.Common.meeting_peer_review import compare_papers
+from Agent.Common.mention_meeting import room, scope_stamp, structured
+from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Position_Analyst.codex_model import AnalysisError
 from Agent.Project_Lead.meeting_protocol import (
     CHANNEL, KEY, ROLE_REPLY, ROLE_REQUEST, TS, USER, MeetingInput, is_text, meta, metadata, pre_read_spec,
@@ -30,9 +37,11 @@ def app_id(event):
 
 
 class MeetingReceiver:
-    def __init__(self, store, client, scope, reviewer, config, *, role="Project_Coach", logger=None):
+    def __init__(self, store, client, scope, reviewer, config, *, role="Project_Coach", logger=None,
+                 documents=None, audience=room):
         self.store, self.client, self.scope, self.reviewer = store, client, scope, reviewer
         self.role = role
+        self._documents, self.audience = documents, audience
         self.log = logger if logger is not None else logging.getLogger("project_coach")
         # Retain the Coach table and its history when sharing the receiver.
         self.table = "coach_meeting_requests" if role == "Project_Coach" else "meeting_requests"
@@ -52,6 +61,7 @@ class MeetingReceiver:
                        state TEXT NOT NULL DEFAULT 'queued', due REAL NOT NULL DEFAULT 0,
                        response TEXT, reply_ts TEXT, PRIMARY KEY(project, request_id))""")
             db.execute(f"UPDATE {self.table} SET state='queued' WHERE state='reading'")
+            db.execute(f"UPDATE {self.table} SET state='waiting_paper' WHERE state='checking_paper'")
             db.execute(f"UPDATE {self.table} SET state='unknown' WHERE state='sending'")
 
     def trusted(self, event):
@@ -68,6 +78,8 @@ class MeetingReceiver:
         kind, data = metadata(event)
         if kind != ROLE_REQUEST or (data.get("role"), data.get("sender_role"), data.get("recipient_app_id")) != (
                 self.role, "Project_Lead", self.scope["app_id"]):
+            return False
+        if "paper_workflow" in data and not valid_request(data):
             return False
         thread = data.get("thread_ts")
         if event.get("type") == "message_metadata_posted" and event.get("team_id") == self.scope["team_id"]:
@@ -92,15 +104,19 @@ class MeetingReceiver:
                        "VALUES (?,?,?,?,?,?)", (project, request, channel, thread, ts, encode(data)))
         return True
 
-    def approved_channel(self, channel):
+    def approved_channel(self, channel, audience=None):
         info = self.client.conversations_info(channel=channel)["channel"]
         if (info.get("id") != channel or not info.get("is_private")
                 or any(info.get(key) for key in ("is_archived", "is_shared", "is_ext_shared", "is_org_shared"))):
             return False
         expected = {self.scope["bot_user_id"], self.scope["user_id"], self.lead["bot_user_id"]}
+        allowed = ({item["bot_user_id"] for item in audience[0].values()} | set(audience[1])
+                   if audience else None)
         cursor = None
-        while expected:
+        while True:
             page = self.client.conversations_members(channel=channel, cursor=cursor, limit=200)
+            if allowed is not None and set(page["members"]) - allowed:
+                return False
             expected.difference_update(page["members"])
             cursor = page.get("response_metadata", {}).get("next_cursor")
             if not cursor:
@@ -112,7 +128,8 @@ class MeetingReceiver:
         found = self.client.conversations_replies(channel=row["channel"], ts=row["thread"], oldest=ts, latest=ts,
                                                   inclusive=True, include_all_metadata=True, limit=15)
         return any(message.get("ts") == ts and message.get("thread_ts") == row["thread"]
-                   and not message.get("hidden") and self.trusted(message) and metadata(message) == (ROLE_REQUEST, data)
+                   and not message.get("hidden") and not message.get("edited")
+                   and self.trusted(message) and metadata(message) == (ROLE_REQUEST, data)
                    for message in found["messages"])
 
     def review(self, data):
@@ -143,39 +160,171 @@ class MeetingReceiver:
                         f"근거 · {quote.strip()}\n이견 · {fields['disagreement']}\n영향 · {fields['impact']}",
                 "metadata": receipt}
 
+    @property
+    def documents(self):
+        if self._documents is None:
+            self._documents = MeetingDocuments()
+        return self._documents
+
+    def thread_messages(self, row):
+        cursor = None
+        while True:
+            page = self.client.conversations_replies(channel=row["channel"], ts=row["thread"],
+                                                       include_all_metadata=True, limit=100, cursor=cursor)
+            yield from page["messages"]
+            next_cursor = page.get("response_metadata", {}).get("next_cursor")
+            if not next_cursor:
+                break
+            if next_cursor == cursor:
+                raise RuntimeError("같은 회의 스레드의 다음 회신을 읽지 못했습니다.")
+            cursor = next_cursor
+
+    def prepare_paper(self, row, data, audience):
+        work = Path(self.store.path).parent
+        executable = getattr(self.reviewer, "binary", None)
+        generate = partial(structured, runtime=work, executable=executable)
+        if data.get("paper_phase") != "peers":
+            if data.get("pre_read"):
+                reply = self.review(data)
+                doc = opinion_document(data, reply["metadata"]["event_payload"])
+            else:
+                doc, fields = unversioned_paper(self.role, data, row["channel"], work, executable, generate)
+                reply = {"text": f"*[검토 의견] {self.role}*\n{doc['summary']}",
+                         "metadata": meta(ROLE_REPLY, role=self.role, **{k: data[k] for k in REQUEST_FIELDS}, **fields)}
+        else:
+            roster = audience[0]
+            saved = self.documents.saved_papers(self.scope["team_id"], row["channel"], row["thread"])
+            papers, own = verify_shared_papers(self.role, data, saved, self.thread_messages(row),
+                                               roster, self.trusted, row["message_ts"])
+            details = {}
+            comparison = compare_papers(self.role, papers, data["agenda_title"], work, executable, generate,
+                                        details=details)
+            assessment = details["assessment"]
+            others = sorted(papers.keys() - {self.role})
+            checked = details["evidence"]
+            fields = {**{k: data[k] for k in REQUEST_FIELDS}, "role": self.role, "conclusion": assessment[:180],
+                      "evidence": "\n".join(f"{author} · {checked[author][0]}" for author in others)[:200],
+                      "disagreement": assessment[:150],
+                      "impact": "\n".join(f"{author} · {checked[author][1]}" for author in others)[:200],
+                      "paper_url": papers[self.role]["url"], "peer_roles": others}
+            for k in ("pre_read_version", "pre_read_quote"):
+                if k in own:
+                    fields[k] = own[k]
+            reply = {"metadata": meta(ROLE_REPLY, **fields), "text": comparison}
+            doc = {"kind": "peer_review", "topic": data["agenda_title"], "heading": "동료 자료 상호 검토",
+                   "summary": assessment, "body": comparison, "missing": ""}
+        reply["metadata"]["event_payload"].update(paper_workflow=1,
+                                                 paper_phase=data.get("paper_phase", "papers"))
+        return {"reply": reply, "document": doc, "stamp": scope_stamp(*audience)}
+
+    def attach_receipt(self, row, data, receipt):
+        if receipt["state"] == "blocked":
+            raise MissingMaterial("역할 문서 저장에 확인이 필요합니다. " + receipt["error"])
+        bundle = json.loads(row["response"])
+        reply = bundle["reply"]
+        reply["_audience"] = bundle["stamp"]
+        fields = reply["metadata"]["event_payload"]
+        peer = data.get("paper_phase") == "peers"
+        fields["peer_review_url" if peer else "paper_url"] = receipt["url"]
+        if len(encode(reply["metadata"]).encode("utf-8")) > 3000:
+            raise MissingMaterial("상호 검토 결과가 Slack 회신 범위를 넘었습니다. 자료 범위를 좁혀 주세요.")
+        reply["text"] += "\n" + title_link(receipt["title"], receipt["url"])
+        return reply
+
+    def paper_audience(self, channel):
+        audience = self.audience(self.scope["team_id"], self.scope["user_id"], channel)
+        if audience:
+            role = audience[0].get(self.role, {})
+            lead = audience[0].get("Project_Lead", {})
+            if (all(lead.get(k) == v for k, v in self.lead.items()) and role.get("app_id") == self.scope["app_id"]
+                    and role.get("bot_user_id") == self.scope["bot_user_id"] and role.get("bot_id")):
+                return audience
+        return None
+
+    def published_reply(self, row, audience):
+        expected = json.loads(row["response"])["metadata"]
+        identity = audience[0][self.role]
+        hits = [message["ts"] for message in self.thread_messages(row)
+                if message.get("thread_ts") == row["thread"] and message.get("ts", "") > row["message_ts"]
+                and not message.get("edited") and not message.get("hidden")
+                and app_id(message) == identity["app_id"] and message.get("bot_id") == identity["bot_id"]
+                and message.get("user") in (None, identity["bot_user_id"]) and message.get("metadata") == expected]
+        return hits[0] if len(hits) == 1 else None
+
     def process_next(self):
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(f"SELECT * FROM {self.table} WHERE state IN ('queued','ready') AND due<=? "
+            row = db.execute(f"SELECT * FROM {self.table} WHERE (state IN ('queued','waiting_paper','ready') OR "
+                             "(state='unknown' AND json_extract(body,'$.paper_workflow')=1 AND "
+                             "json_type(response,'$.metadata')='object')) AND due<=? "
                              "ORDER BY message_ts LIMIT 1", (time.time(),)).fetchone()
             if row is None:
                 return False
-            new = "reading" if row["state"] == "queued" else "sending"
+            new = {"queued": "reading", "ready": "sending", "waiting_paper": "checking_paper",
+                   "unknown": "unknown"}[row["state"]]
             db.execute(f"UPDATE {self.table} SET state=? WHERE project=? AND request_id=?",
                        (new, row["project"], row["request_id"]))
         ts, response, delay, posting = None, row["response"], 0, False
         try:
             data = json.loads(row["body"])
-            if (self.projects.get(row["project"]) != row["channel"] or not self.approved_channel(row["channel"])
-                    or not self.original_request(row, data)):
+            formal = data.get("paper_workflow") == 1
+            audience = self.paper_audience(row["channel"]) if formal else None
+            keys = self.scope["team_id"], row["channel"], row["thread"], row["message_ts"], self.role
+            receipt = self.documents.receipt(self.documents.identifier(*keys)) if new == "checking_paper" else None
+            if self.projects.get(row["project"]) != row["channel"] or (formal and not audience):
                 state = "rejected"
-            elif new == "reading":
+            elif receipt and receipt["state"] == "pending":
+                state, delay = "waiting_paper", 8
+            elif (formal and new in {"sending", "unknown"} and (stamp := json.loads(response).get("_audience"))
+                  and stamp != scope_stamp(*audience)):
+                state = "rejected"
+            elif not self.approved_channel(row["channel"], audience) or not self.original_request(row, data):
+                state = "rejected"
+            elif new == "reading" and formal:
                 try:
-                    reply = self.review(data)
-                except AnalysisError as error:
-                    reply = {"text": f"{self.role} 사전 자료 확인 대기 · {row['request_id']}\n{error}"}
-                state, response = "ready", encode(reply)
+                    material = self.prepare_paper(row, data, audience)
+                except AnalysisError:
+                    raise
+                except RuntimeError as error:
+                    raise MissingMaterial("자료 읽기나 근거 대조를 마치지 못했습니다. 원문 접근과 검토 범위를 확인해 주세요.") from error
+                state, response = "waiting_paper", encode(material)
+            elif new == "checking_paper":
+                bundle = json.loads(response)
+                if bundle["stamp"] != scope_stamp(*audience):
+                    state = "rejected"
+                elif receipt is None:
+                    self.documents.submit(*keys, bundle["stamp"], bundle["document"])
+                    state, delay = "waiting_paper", 5
+                elif receipt["state"] in {"saved", "blocked"}:
+                    state, response = "ready", encode(self.attach_receipt(row, data, receipt))
+                else:
+                    state, delay = "waiting_paper", 8
+            elif new == "reading":
+                state, response = "ready", encode(self.review(data))
+            elif new == "unknown":
+                ts = self.published_reply(row, audience)
+                state, delay = ("sent", 0) if ts else ("unknown", 120)
             else:
                 posting = True
                 message = json.loads(response)
+                message.pop("_audience", None)
                 ts = self.client.chat_postMessage(channel=row["channel"], thread_ts=row["thread"],
                                                   unfurl_links=False, unfurl_media=False,
                                                   **slack_reply(message.pop("text")), **message).get("ts")
                 state = "sent" if ts else "unknown"
+        except (AnalysisError, MissingMaterial) as error:
+            state = "ready"
+            problem = {"text": (f"*[검토 자료 확인 대기] {self.role}*\n{error}" if formal else
+                                f"{self.role} 사전 자료 확인 대기 · {row['request_id']}\n{error}")}
+            if formal and audience:
+                problem["_audience"] = scope_stamp(*audience)
+            response = encode(problem)
         except SlackApiError as error:
             if error.response.status_code == 429:
                 retry = str(error.response.headers.get("Retry-After", "5"))
                 state, delay = row["state"], max(1, int(retry)) if retry.isdigit() else 5
+            elif new == "unknown":
+                state, delay = "unknown", 120
             elif posting and (error.response.status_code >= 500 or error.response.get("error") in {
                     "fatal_error", "internal_error", "request_timeout", "service_unavailable"}):
                 state = "unknown"
@@ -183,10 +332,16 @@ class MeetingReceiver:
                 state = "rejected"
         except Exception as error:
             self.log.warning("회의 요청 처리 실패 (%s / %s)", row["request_id"], type(error).__name__)
-            state = "unknown" if posting else "rejected"
+            if posting or new == "unknown":
+                state, delay = "unknown", 120
+            elif formal and new in {"reading", "checking_paper"}:
+                # Read/queue failures are recoverable. A saved outbox never regenerates a finished review.
+                state, delay = row["state"], 60
+            else:
+                state = "rejected"
         with self.store.db() as db:
             db.execute(f"UPDATE {self.table} SET state=?, response=?, reply_ts=?, due=? "
-                       "WHERE project=? AND request_id=?", (state, response if state in {"ready", "unknown"} else None,
+                       "WHERE project=? AND request_id=?", (state, response if state in {"waiting_paper", "ready", "unknown"} else None,
                                                            ts, time.time() + delay, row["project"], row["request_id"]))
         self.log.info("회의 요청 (%s / %s / %s)", row["request_id"], state, ts or "-")
         return True

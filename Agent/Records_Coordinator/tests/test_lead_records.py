@@ -1,17 +1,21 @@
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
+from Agent.Common.display_numbers import DisplayNumbers
 from Agent.Common.slack_reply import slack_reply
 from Agent.Project_Lead.meeting_store import SCHEMA
-from Agent.Records_Coordinator.contracts import QUESTION, Review, Scope
+from Agent.Records_Coordinator.contracts import QUESTION, Review, Scope, Sender, Uncertain
 from Agent.Records_Coordinator.lead_approvals import LeadApprovals
-from Agent.Records_Coordinator.lead_records import REPLY, REQUEST
+from Agent.Records_Coordinator.lead_records import REPLY, REQUEST, issued_meeting_numbers
 from Agent.Records_Coordinator.meetings import permalink
+from Agent.Records_Coordinator.notion import Notion
 from Agent.Records_Coordinator.slack_runtime import Worker
 from Agent.Records_Coordinator.storage import Store
 from Agent.Records_Coordinator.tests.test_records_coordinator import FakeNotion, FakeSheets, FakeSlack, ts
@@ -43,6 +47,37 @@ class ProjectSlack(FakeSlack):
         self.posts.append(reply)
         self.add(reply)
         return {"ts": reply["ts"], "channel": channel}
+
+
+class HomeNotion(FakeNotion):
+    parent, meeting_data_source_id = "old-parent", "catalog"
+    sync_meeting_properties = Notion.sync_meeting_properties
+
+    def __init__(self):
+        super().__init__()
+        self.patches, self.reads = [], 0
+        self.lose_patch = False
+        self.edit_before_read = {}
+        self.properties = {name: {"type": "rich_text", "rich_text": []}
+                           for name in ("PJ 번호", "안건 번호", "한 줄 요약")}
+        self.properties["원본 URL"] = {"type": "url", "url": permalink(CHANNEL, ROOT)}
+
+    def request(self, method, path, data=None):
+        key = path.removeprefix("pages/")
+        assert key in self.pages
+        if method == "GET":
+            self.reads += 1
+            self.properties.update(self.edit_before_read.pop(self.reads, {}))
+        elif method == "PATCH":
+            self.patches.append(set(data["properties"]))
+            for name, encoded in data["properties"].items():
+                self.properties[name]["rich_text"] = [
+                    {**span, "plain_text": span["text"]["content"]} for span in encoded["rich_text"]]
+            if self.lose_patch:
+                self.lose_patch = False
+                raise Uncertain("property response lost")
+        return {"id": key, "parent": {"data_source_id": self.meeting_data_source_id},
+                "properties": deepcopy(self.properties)}
 
 
 class LeadRecordsTests(unittest.TestCase):
@@ -141,6 +176,99 @@ class LeadRecordsTests(unittest.TestCase):
         self.assertFalse(self.worker.process())
         self.assertEqual((0, 0, 0), (self.notion.creates, self.sheets.writes, len(self.slack.posts)))
 
+    def test_home_numbers_and_latest_summary_follow_verified_handoff_and_preserve_reader_edits(self):
+        self.notion = HomeNotion()
+        self.notion.lose_patch = True
+        ledger = self.db.with_name("numbers.sqlite3")
+        registry = DisplayNumbers(ledger)
+        when = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        pj = registry.assign("PJ", PROJECT, when)
+        agenda = registry.assign("DF", AGENDA, when)
+        self.restart()
+        self.worker.lead.number_registry = ledger
+        self.worker.intake(self.add_handoff(1, patch={"display_id": "untrusted"}))
+        self.worker.process()
+        self.assertEqual(0, self.sheets.writes)
+        self.restart()
+        self.worker.lead.number_registry = ledger
+        self.store.delay("EvTest1", 0)
+        self.worker.process()
+
+        def current(name):
+            return self.notion.properties[name]["rich_text"][0]["plain_text"]
+
+        self.assertEqual((pj, agenda, "v1 · 첫 선택"), tuple(current(name) for name in
+                         ("PJ 번호", "안건 번호", "한 줄 요약")))
+        self.worker.intake(self.add_handoff(2, confirmed="수정한 범위", choice="직접 수정한 범위"))
+        self.worker.process()
+        self.assertEqual("v2 · 수정한 범위", current("한 줄 요약"))
+        self.worker.intake(self.add_handoff(1, envelope_id="EvReplayHistorical"))
+        self.worker.process()
+        self.assertEqual("v2 · 수정한 범위", current("한 줄 요약"))
+        self.assertEqual([{"PJ 번호", "안건 번호", "한 줄 요약"}, {"한 줄 요약"}], self.notion.patches)
+        self.notion.properties["한 줄 요약"]["rich_text"] = [
+            {"type": "text", "plain_text": "사람이 작성한 요약", "text": {"content": "사람이 작성한 요약"}}]
+        self.notion.properties["안건 번호"]["rich_text"] = []
+        self.worker.intake(self.add_handoff(3, confirmed="다음 범위", choice="직접 다음 범위"))
+        self.worker.process()
+        self.assertEqual("사람이 작성한 요약", current("한 줄 요약"))
+        self.assertEqual([], self.notion.properties["안건 번호"]["rich_text"])
+        self.assertEqual((1, 3, 2), (self.notion.creates, self.sheets.writes, len(self.notion.patches)))
+
+    def test_missing_or_invalid_catalog_fields_wait_until_fixed_before_completion(self):
+        self.notion = HomeNotion()
+        self.restart()
+        self.worker.lead.number_registry = self.db.with_name("numbers.sqlite3")
+        registry = DisplayNumbers(self.worker.lead.number_registry)
+        when = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        registry.assign("PJ", PROJECT, when)
+        registry.assign("DF", AGENDA, when)
+        self.worker.intake(self.add_handoff(1))
+        for name in ("PJ 번호", "안건 번호", "한 줄 요약"):
+            expected = self.notion.properties.pop(name)
+            for invalid in ({}, {"type": "select", "select": None}):
+                if invalid:
+                    self.notion.properties[name] = invalid
+                self.store.delay("EvTest1", 0)
+                self.assertTrue(self.worker.process())
+                self.assertFalse(self.notion.patches)
+                self.assertEqual((0, 0), (self.sheets.writes, len(self.slack.posts)))
+                self.assertIn(name, self.store.get("lead_meeting", f"RC-{CHANNEL}-{ROOT}")["catalog_issue"])
+            self.notion.properties[name] = expected
+        self.store.delay("EvTest1", 0)
+        self.assertTrue(self.worker.process())
+        self.assertEqual((1, 1, 1), (len(self.notion.patches), self.sheets.writes, len(self.slack.posts)))
+        self.assertNotIn("catalog_issue", self.store.get("lead_meeting", f"RC-{CHANNEL}-{ROOT}"))
+
+    def test_manual_edit_between_first_read_and_patch_survives_the_retry(self):
+        self.notion = HomeNotion()
+        self.restart()
+        self.worker.lead.number_registry = self.db.with_name("numbers.sqlite3")
+        DisplayNumbers(self.worker.lead.number_registry).assign("PJ", PROJECT, datetime(2026, 11, 28, tzinfo=timezone.utc))
+        self.worker.intake(self.add_handoff(1))
+        human = {"type": "rich_text", "rich_text": [
+            {"type": "text", "plain_text": "직접 수정한 요약", "text": {"content": "직접 수정한 요약"}}]}
+        self.notion.edit_before_read[2] = {"한 줄 요약": human}
+        self.assertTrue(self.worker.process())
+        self.assertEqual(([], 0, 0), (self.notion.patches, self.sheets.writes, len(self.slack.posts)))
+        self.store.delay("EvTest1", 0)
+        self.assertTrue(self.worker.process())
+        self.assertEqual(human, self.notion.properties["한 줄 요약"])
+        self.assertEqual([{"PJ 번호"}], self.notion.patches)
+        self.assertEqual((1, 1), (self.sheets.writes, len(self.slack.posts)))
+
+    def test_numbers_are_read_only_and_match_the_original_sources(self):
+        ledger = self.db.with_name("numbers.sqlite3")
+        self.assertEqual({}, issued_meeting_numbers(ledger, PROJECT, AGENDA))
+        self.assertFalse(ledger.exists())
+        registry = DisplayNumbers(ledger)
+        when = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        pj = registry.assign("PJ", PROJECT, when)
+        rv = registry.assign("RV", AGENDA, when)
+        self.assertEqual({"PJ 번호": pj, "안건 번호": rv}, issued_meeting_numbers(ledger, pj, AGENDA))
+        self.assertEqual({"PJ 번호": pj}, issued_meeting_numbers(ledger, PROJECT, "another-thread"))
+        self.assertEqual({}, issued_meeting_numbers(ledger, "another-project", rv))
+
     def test_slack_formatted_options_keep_one_record_for_the_original_decision(self):
         first = self.add_handoff(1, rich_text=True)
         for event in (first, {**first, "event_id": "EvDuplicateFormatted"}):
@@ -203,6 +331,51 @@ class LeadRecordsTests(unittest.TestCase):
         self.assertNotIn("Q-9999-1", content)
         self.assertIn("v1 · 첫 선택", content.split("확정 결정\n", 1)[1])
         self.assertNotIn("검토해 보자", content.split("확정 결정\n", 1)[1])
+
+    def test_role_opinion_links_the_requested_edition_only_and_survives_a_revision(self):
+        self.scope = replace(self.scope, senders={**self.scope.senders,
+            "BCOACH": Sender("Project_Coach", app_id="ACOACH")})
+        self.restart()
+        shared = {"role": "Project_Coach", "agenda_id": AGENDA, "project_id": PROJECT,
+                  "thread_ts": ROOT, "request_id": "R-SAMPLE"}
+        page = "00000000-0000-0000-0000-000000000001"
+        url = "https://app.notion.com/p/" + page.replace("-", "")
+        request = {**shared, "sender_role": "Project_Lead", "recipient_app_id": "ACOACH",
+                   "pre_read": {"url": url, "page_id": page, "version": "v1"}}
+        self.slack.add({"ts": ts(3), "thread_ts": ROOT, "bot_id": "BLEAD", "app_id": "ALEAD",
+                        "metadata": {"event_type": "lead_meeting_role_request_v1", "event_payload": request}})
+        reply = {**shared, "pre_read_version": "v1", "pre_read_quote": "검토할 수 있는 시간은 삼십 분이다.",
+                 "conclusion": "첫 구간만 점검", "evidence": "가용 시간 삼십 분", "disagreement": "없음",
+                 "impact": "다음 구간은 후속 점검"}
+        self.approval_database(roles=("Records_Coordinator", "Project_Coach"))
+        self.slack.project_members = self.slack.project_members | {"UCOACH"}
+        with closing(sqlite3.connect(self.lead_db)) as db, db:
+            body = json.loads(db.execute("SELECT body FROM lead_projects").fetchone()[0])
+            body["verified"]["Project_Coach"] = {"app_id": "ACOACH", "bot_id": "BCOACH", "bot_user_id": "UCOACH"}
+            db.execute("UPDATE lead_projects SET body=?", (json.dumps(body),))
+            checked = {"link": permalink(CHANNEL, ts(4)), "pre_read_version": "v1",
+                       "pre_read_quote": reply["pre_read_quote"]}
+            db.execute("INSERT INTO lead_meetings(id,channel,thread,body) VALUES(?,?,?,?)",
+                       (AGENDA, CHANNEL, ROOT, json.dumps({"project": PROJECT, "results": {"Project_Coach": checked}})))
+        for stamp, version, quote in ((4, "v1", reply["pre_read_quote"]), (5, "다른개정", "변경 전 문구"),
+                                      (6, "v1", "읽은 본문에 없는 인용")):
+            self.slack.add({"ts": ts(stamp), "thread_ts": ROOT, "text": "코치 회신",
+                            "user": "UCOACH", "bot_id": "BCOACH", "app_id": "ACOACH", "metadata": {
+                                "event_type": "lead_meeting_role_reply_v1",
+                                "event_payload": {**reply, "pre_read_version": version, "pre_read_quote": quote}}})
+        first = self.add_handoff(1)
+        second = self.add_handoff(2, confirmed="수정한 범위", choice="직접 수정한 범위")
+        for event in (first, second, {**second, "event_id": "EvRepeated"}):
+            self.worker.intake(event)
+            self.assertTrue(self.worker.process())
+        content = next(iter(self.notion.pages.values()))[3]
+        self.assertEqual(content.count(f"<{url}|공용 사전자료 v1>"), 1)
+        self.assertIn("가용 시간 삼십 분", content)
+        self.assertIn("원문 근거 · 검토할 수 있는 시간은 삼십 분이다.", content)
+        self.assertEqual(content.count("자료 확인 대기"), 2)
+        self.assertNotIn("읽은 본문에 없는 인용", content)
+        self.assertIn("영향 · 다음 구간은 후속 점검", content)
+        self.assertEqual((1, 1, 2), (self.notion.creates, self.notion.updates, self.sheets.writes))
 
     def test_static_record_keeps_the_same_page_after_enabling_approvals(self):
         self.worker.intake(self.add_handoff(1))

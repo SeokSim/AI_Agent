@@ -188,11 +188,14 @@ class GitRecords:
     def verify_shared(self, work, change, blobs):
         index_versions = [change.base, change.source]
         head = self.run(self.shared, "rev-parse", "--verify", "HEAD", read=True).decode().strip()
-        # A checkout can stay on main while notices build on the newer review branch.
-        # Only its exact unchanged stage-0 entry qualifies as an earlier baseline.
-        if head not in index_versions and not self.run(self.shared, "merge-base", "--is-ancestor",
-                                                       head, change.base, allow=(1,)):
-            index_versions.append(head)
+        if head not in index_versions:
+            # A PR merge can leave main at the review ancestor's exact tree with a different SHA.
+            bases = self.run(self.shared, "merge-base", "--all", head, change.base, read=True, allow=(1,)).decode().split()
+            head_tree = self.run(self.shared, "rev-parse", head + "^{tree}", read=True)
+            for ancestor in bases:
+                if ancestor == head or self.run(work, "rev-parse", ancestor + "^{tree}", read=True) == head_tree:
+                    index_versions.append(ancestor)
+                    break
         for path, desired in blobs.items():
             target = self.shared
             for part in path.split("/"):

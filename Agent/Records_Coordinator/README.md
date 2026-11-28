@@ -1,6 +1,8 @@
 # Records_Coordinator
 
-Records_Coordinator는 비공개 Slack 기록 채널에서 변경 통지와 회의록 요청을 받습니다. 변경은 격리된 Git 공간에서 검토 브랜치에 반영하고 전용 Google Sheets에 기록합니다. 회의는 Slack 원문을 대조해 Notion 페이지 한 곳에 기록하고 사용자 결정을 같은 페이지에 갱신합니다.
+Records_Coordinator는 다른 역할의 코드 변경 통지를 `#code-history`에서 받고, 프로젝트 결정은 승인된 원래 회의 스레드에서 받습니다. 변경은 격리된 Git 공간에서 검토 브랜치에 반영하고 전용 Google Sheets에 기록합니다. 회의록은 역할별 문서와 Slack의 논의·사용자 결정을 대조해 Notion에 작성하며, 수정 결정도 같은 페이지에 갱신합니다.
+
+전용 채널 `#agent-records`는 현재 작업자의 시작 검사와 전용 조회 명령에 연결돼 있습니다. 이 채널을 보관하려면 시작 검사를 새 경로에 맞춘 후 코드 변경과 회의 기록이 모두 재연결되는지 확인합니다.
 
 - 운영 및 승인 기준과 발신 계약은 [OPERATIONS.md](OPERATIONS.md)에 있습니다.
 - Slack 앱 등록과 Windows 작업자 연결은 [SLACK.md](SLACK.md)를 따릅니다.

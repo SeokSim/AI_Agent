@@ -30,6 +30,16 @@ class LeadApprovals:
         if not {"lead_projects", "lead_project_proposals"} <= tables:
             raise Review("Project_Lead의 로컬 착수 승인 데이터베이스를 확인해 주세요.")
 
+    def meeting_results(self, project, channel, thread, agenda):
+        """Read the replies the Lead accepted after checking their quotations against the edition."""
+        with closing(sqlite3.connect(self.database, uri=True, timeout=1)) as db:
+            row = db.execute("""SELECT json_extract(body,'$.paper_results'), json_extract(body,'$.peer_results'),
+                json_extract(body,'$.results') FROM lead_meetings
+                WHERE id=? AND channel=? AND thread=? AND json_extract(body,'$.project')=?""",
+                             (agenda, channel, thread, project)).fetchone()
+        return {(role, result["link"]): result for group in (row or ()) if group
+                for role, result in json.loads(group).items() if isinstance(result, dict) and result.get("link")}
+
     def find(self, project, recorder_bot, recorder_user):
         if not fits(IDENTIFIER, project):
             return None

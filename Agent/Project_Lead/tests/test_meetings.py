@@ -199,6 +199,57 @@ class TestMeetings(unittest.TestCase):
         return [post for post in self.slack.posts if post["thread_ts"] == thread
                 and (post.get("metadata") or {}).get("event_type") == kind]
 
+    def test_formal_review_waits_for_each_verified_paper_and_each_peer_reply(self):
+        roles = ["Project_Coach", "Position_Analyst"]
+        papers = []
+        receipts = {}
+        catalog = SimpleNamespace(saved_papers=lambda *scope: papers if scope == ("TTEAM", "CNEW1", thread) else [],
+                                  identifier=lambda *key: key, receipt=receipts.get)
+        self.flow.documents = catalog
+        _, channel = self.provision(roles=",".join(roles))
+        thread = self.start_meeting(channel, ",".join(roles), f"\n사전자료: {PAGE_URL} | {VERSION}")
+        initial = self.posts(ROLE_REQUEST, thread)
+        source = dict(pre_read_version=VERSION, pre_read_quote=SOURCE_QUOTE, paper_workflow=1)
+        self.assertEqual(2, len(initial))
+        for number, request in enumerate(initial, 2):
+            data = request["metadata"]["event_payload"]
+            url = f"https://app.notion.com/p/{number:032x}"
+            self.assertEqual("private-demo", data["project_name"])
+            self.assertEqual("실행안", data["agenda_title"])
+            self.respond(channel, thread, request, paper_url=url, **source)
+            self.run_pending()
+            self.assertNotIn(data["role"], self.meeting(thread)["paper_results"])
+            papers.append(dict(role=data["role"], url=url, ts=request["ts"], project=data["project_name"],
+                               topic=data["agenda_title"]))
+            self.respond(channel, thread, request, paper_url=url, **source)
+            self.run_pending()
+        rounds = self.posts(ROLE_REQUEST, thread)
+        self.assertEqual(4, len(rounds))
+        self.assertFalse(self.posts(QUESTION, thread))
+        self.restart()
+        self.flow.documents = catalog
+        for request in rounds[2:]:
+            data = request["metadata"]["event_payload"]
+            role = data["role"]
+            self.assertEqual("peers", data["paper_phase"])
+            self.assertEqual(set(roles), set(data["peer_papers"]))
+            own = data["peer_papers"][role]["url"]
+            self.respond(channel, thread, request, paper_url=own, paper_phase="peers", peer_roles=[], **source)
+            self.run_pending()
+            review_url = PAGE_URL + "#" + request["ts"].replace(".", "")
+            peers = [name for name in roles if name != role]
+            self.respond(channel, thread, request, paper_url=own, paper_phase="peers", peer_roles=peers,
+                         peer_review_url=review_url, **source)
+            self.run_pending()
+            self.assertNotIn(role, self.meeting(thread)["peer_results"])
+            receipts["TTEAM", channel, thread, request["ts"], role] = dict(state="saved", url=review_url)
+            self.respond(channel, thread, request, paper_url=own, paper_phase="peers",
+                         peer_roles=peers, peer_review_url=review_url, **source)
+            self.run_pending()
+        self.assertEqual(set(roles), set(self.meeting(thread)["peer_results"]))
+        self.assertEqual(1, len(self.posts(QUESTION, thread)))
+        self.assertEqual(4, len(self.posts(ROLE_REQUEST, thread)))
+
     def meeting(self, thread):
         with self.flow.state.db() as db:
             return json.loads(db.execute("SELECT body FROM lead_meetings WHERE thread=?", (thread,)).fetchone()[0])

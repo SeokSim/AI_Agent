@@ -1,6 +1,7 @@
 """Exercise the full worker using real Git objects, SQLite, and simulated service ports."""
 
 from dataclasses import replace
+from itertools import product
 import logging
 from pathlib import Path
 import subprocess
@@ -15,7 +16,8 @@ from Agent.Records_Coordinator.codex_model import Model, OPERATIONS, STRING, sch
 from Agent.Records_Coordinator.contracts import CHANGE, QUESTION, ChangeHistory, Review, Scope, Uncertain, digest
 from Agent.Records_Coordinator.git_records import GitError, GitRecords
 from Agent.Records_Coordinator.meetings import permalink
-from Agent.Records_Coordinator.notion import Notion, paragraph, save_managed_page
+from Agent.Records_Coordinator.meeting_catalog import approve_catalog, historical_original, recover_meeting, require_catalog
+from Agent.Records_Coordinator.notion import DiscussionPage, Notion, paragraph, save_managed_page, stored_text
 from Agent.Records_Coordinator.sheets import HEADERS, Sheets
 from Agent.Records_Coordinator.slack_runtime import RECEIPT, Slack, Worker, connect
 from Agent.Records_Coordinator.storage import Store, worker_lock
@@ -384,6 +386,44 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("같은 파일이 통지 원본과 다릅니다", self.slack.posts[-1]["text"])
         self.assertEqual(0, self.sheets.writes)
 
+    def test_merged_checkout_accepts_exact_common_tree_but_rejects_other_staged_content(self):
+        path = self.shared / "docs/log.md"
+        git(self.shared, "switch", "-c", "review-fixture")
+        common = self.snapshot(["docs/log.md"])
+        git(self.shared, "switch", "main")
+        git(self.shared, "merge", "--no-ff", "--no-edit", "review-fixture")
+        main = git(self.shared, "rev-parse", "HEAD")
+        git(self.shared, "switch", "review-fixture")
+        self.base = self.snapshot(["docs/log.md"])
+        git(self.shared, "push", str(self.remote), f"HEAD:refs/heads/{self.scope.review_branch}")
+        source = self.snapshot(["docs/log.md"])
+        wanted = path.read_bytes()
+        git(self.shared, "switch", "main")
+        self.assertEqual(common, git(self.shared, "merge-base", main, self.base))
+        self.assertEqual(git(self.shared, "rev-parse", common + "^{tree}"), git(self.shared, "rev-parse", "HEAD^{tree}"))
+        notice = self.change(source)
+
+        git(self.shared, "switch", "-c", "nonmatching-tree")
+        self.snapshot(["docs/other.md"])
+        path.write_bytes(wanted)
+        self.emit(1, bot=BOT, payload=(CHANGE, {**notice, "id": "different-tree"}))
+        self.assertIn("스테이징에 다른 작업", self.slack.posts[-1]["text"])
+
+        git(self.shared, "switch", "main")
+        path.write_bytes(b"intentionally staged\n")
+        git(self.shared, "add", "docs/log.md")
+        path.write_bytes(wanted)
+        self.emit(2, bot=BOT, payload=(CHANGE, {**notice, "id": "different-index"}))
+        self.assertIn("스테이징에 다른 작업", self.slack.posts[-1]["text"])
+        git(self.shared, "restore", "--staged", "--", "docs/log.md")
+        before = git(self.shared, "ls-files", "--stage")
+        self.emit(3, bot=BOT, payload=(CHANGE, notice))
+        state = self.store.get("change", notice["id"])
+        self.assertEqual("기록 완료", state["status"])
+        self.assertEqual(state["sha"], git(self.remote, "rev-parse", self.scope.review_branch))
+        self.assertEqual(before, git(self.shared, "ls-files", "--stage"))
+        self.assertEqual(main, git(self.shared, "rev-parse", "main"))
+
     def test_sensitive_version_and_same_thread_approval(self):
         source = self.snapshot(["Agent/main.py"])
         self.emit(1, bot=BOT, payload=(CHANGE, self.change(source, [{"path": "Agent/main.py", "kind": "M"}])))
@@ -592,6 +632,406 @@ class WorkerTests(unittest.TestCase):
 
 
 class NotionContractTests(unittest.TestCase):
+    def test_first_home_approval_waits_for_legacy_decisions_and_role_submissions(self):
+        from Agent.Common.meeting_documents import MeetingDocuments
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        config["records"].update(approved=True, meeting_data_source_id="0"*31 + "2")
+        scope = Scope.read(config)
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "records.sqlite3")
+            docs = MeetingDocuments(Path(directory) / "documents.sqlite3")
+            store.receive("pending", scope.version, {"lead_record": {"thread_ts": ts(1)}})
+            with self.assertRaises(Review):
+                approve_catalog(scope, store, docs.path, scope.meeting_data_source_id)
+            self.assertIsNone(store.get("catalog_approval", "meetings"))
+            require_catalog(replace(scope, meeting_data_source_id=None), store)
+            store.finish("pending")
+            submission = docs.submit(scope.slack["team_id"], "CDEMO", ts(1), ts(2), "Project_Coach", "test", {})
+            with self.assertRaises(Review):
+                approve_catalog(scope, store, docs.path, scope.meeting_data_source_id)
+            self.assertIsNone(store.get("catalog_approval", "meetings"))
+            with docs.db() as db:
+                db.execute("UPDATE submissions SET state='saved' WHERE id=?", (submission,))
+            approve_catalog(scope, store, docs.path, scope.meeting_data_source_id)
+            require_catalog(scope, Store(store.path))
+
+    def test_recover_existing_page_append_retries_only_the_missing_original_block(self):
+        import json
+        from Agent.Common.meeting_documents import MeetingDocuments, save_section
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        config["records"].update(approved=True, meeting_data_source_id="0"*31 + "2")
+        scope = Scope.read(config)
+        channel, thread = "CDEMO", ts(1)
+        key, source = f"RC-{channel}-{thread}", permalink(channel, thread)
+        footer = "\n\n회의 원문\n" + source
+        title = "원본 검토 — 회의 자료와 회의록"
+        decision, paper = "핵심 요약\nA" + footer, title + footer
+        entry = {"role": "Project_Coach", "heading": "검토", "body": "근거 자료"}
+        role_body = "Project_Coach · 검토\n근거 자료"
+
+        for lane in ("decision", "paper", "role_section"):
+            for applied in (False, True):
+                with self.subTest(lane=lane, applied=applied), TemporaryDirectory() as directory:
+                    store = Store(Path(directory) / "records.sqlite3")
+                    docs = MeetingDocuments(Path(directory) / "documents.sqlite3")
+                    approve_catalog(scope, store, docs.path, scope.meeting_data_source_id)
+                    store.put("meeting_original", source, {"page": "page", "catalog": scope.meeting_data_source_id})
+                    api = Notion(scope.notion_parent, "example", scope.meeting_data_source_id)
+                    api.catalog_store = store
+                    saved = {"id": "page", "url": "page-url", "parent": {"type": "data_source_id",
+                             "data_source_id": scope.meeting_data_source_id}, "properties": {"원본 URL": {"url": source}}}
+                    blocks = ["사람이 작성한 앞선 결과"]
+                    if lane != "decision" or applied:
+                        blocks.append(decision)
+                    if lane != "paper" or applied:
+                        blocks.append(paper)
+                    if lane == "role_section" and applied:
+                        blocks.append(role_body)
+                    def children(_):
+                        return [{"id": str(n), "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": text}]}}
+                                for n, text in enumerate(blocks)]
+                    def request(method, path, data=None):
+                        if (method, path) == ("GET", "pages/page"):
+                            return saved
+                        if (method, path) == ("PATCH", "blocks/page/children"):
+                            rich = data["children"][0]["paragraph"]["rich_text"]
+                            blocks.append("".join(span["text"]["content"] for span in rich))
+                            return {}
+                        self.fail((method,path))
+                    api.children, api.request = children, Mock(side_effect=request)
+                    state = {"page": "page", "title": title}
+                    if lane == "decision":
+                        state.update(adding_managed=True, content=decision)
+                        store.put("lead_meeting", key, state)
+                    else:
+                        if lane == "paper":
+                            state.update(adding_managed=True, content=paper)
+                        else:
+                            state.update(adding_section="opinion", entries={"opinion": entry}, written=digest(paper))
+                        doc_key = (scope.slack["team_id"], channel, thread)
+                        submission = docs.submit(*doc_key, ts(2), "Project_Coach", "test", {"topic": title})
+                        with docs.db() as db:
+                            db.execute("INSERT INTO pages VALUES(?,?,?,?)", (*doc_key, json.dumps(state)))
+                            db.execute("UPDATE submissions SET state='blocked',error=? WHERE id=?",
+                                       ("Notion의 회의 페이지 또는 역할 자료 생성 여부를 확인해야 합니다.", submission))
+                    if not applied:
+                        with self.assertRaises(Review):
+                            recover_meeting(scope, store, api, docs.path, source, confirm_absent=False)
+                    recover_meeting(scope, store, api, docs.path, source, confirm_absent=not applied)
+                    before = len(blocks)
+                    if lane == "decision":
+                        state = store.get("lead_meeting", key)
+                        run = lambda: save_managed_page(api, key, "결정", decision, state, lambda: None)
+                    else:
+                        with docs.db() as db:
+                            state = json.loads(db.execute("SELECT data FROM pages").fetchone()[0])
+                        self.assertEqual("pending", docs.receipt(submission)["state"])
+                        if lane == "paper":
+                            port = DiscussionPage(api, title, source, state)
+                            run = lambda: save_managed_page(port, source, title, paper, state, lambda: None)
+                        else:
+                            run = lambda: save_section(api, state, "opinion", entry, lambda: None)
+                    run()
+                    run()
+                    self.assertEqual(before + int(not applied), len(blocks))
+                    self.assertEqual("page", state["page"])
+                    self.assertIn("사람이 작성한 앞선 결과", blocks)
+                    self.assertNotIn("retry_managed", state)
+                    self.assertNotIn("retry_section", state)
+
+    def test_catalog_change_needs_target_bound_approval_and_drained_old_work(self):
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        config["records"].update(approved=True, meeting_data_source_id="0"*31 + "2")
+        scope = Scope.read(config)
+        other = replace(scope, meeting_data_source_id="00000000-0000-0000-0000-000000000003")
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "records.sqlite3")
+            queue = Path(directory) / "papers.sqlite3"
+            with self.assertRaises(Review):
+                require_catalog(scope, store)
+            approve_catalog(scope, store, queue, scope.meeting_data_source_id)
+            require_catalog(scope, Store(store.path))
+            store.put("meeting_original", "original", {"creating": True, "catalog": scope.meeting_data_source_id})
+            with self.assertRaises(Review):
+                require_catalog(other, store)
+            with self.assertRaises(Review):
+                require_catalog(replace(scope, meeting_data_source_id=None), store)
+            with self.assertRaises(Review):
+                approve_catalog(other, store, queue, other.meeting_data_source_id, scope.meeting_data_source_id)
+            store.put("meeting_original", "original", {"page": "old-page", "catalog": scope.meeting_data_source_id})
+            with self.assertRaises(Review):
+                approve_catalog(other, store, queue, other.meeting_data_source_id)
+            approve_catalog(other, store, queue, other.meeting_data_source_id, scope.meeting_data_source_id)
+            require_catalog(other, store)
+            self.assertEqual("old-page", store.get("meeting_original", "original")["page"])
+            self.assertEqual(scope.version, other.version)
+
+    def test_operator_absence_releases_one_source_and_wakes_its_paper_and_decision_queues(self):
+        from Agent.Common.meeting_documents import MeetingDocuments
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        config["records"].update(approved=True, meeting_data_source_id="0"*31 + "2")
+        scope = Scope.read(config)
+        channel, thread = "CDEMO", ts(1)
+        source = permalink(channel, thread)
+        key = f"RC-{channel}-{thread}"
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "records.sqlite3")
+            docs = MeetingDocuments(Path(directory) / "documents.sqlite3")
+            approve_catalog(scope, store, docs.path, scope.meeting_data_source_id)
+            store.receive("event", scope.version, {"lead_record": {"channel_id": channel, "thread_ts": thread}})
+            store.delay("event", 10**11)
+            team = scope.slack["team_id"]
+            submit = docs.submit(team, channel, thread, ts(2), "Project_Coach", "test", {"topic": "review"})
+            peer = docs.submit(team, channel, ts(3), ts(4), "Project_Coach", "test", {"topic": "other"})
+            with docs.db() as db:
+                db.execute("INSERT INTO pages VALUES(?,?,?,?)", (team,channel,thread,'{"creating":true}'))
+                db.execute("UPDATE submissions SET state='blocked',error=?",
+                           ("Notion의 회의 페이지 또는 역할 자료 생성 여부를 확인해야 합니다.",))
+            api = Notion(scope.notion_parent, "example", scope.meeting_data_source_id)
+            api.catalog_store = store
+            api.locate = Mock(return_value=None)
+            api.create = Mock(side_effect=Uncertain("unknown"))
+            state = {}
+            body = "핵심 요약\n범위\n\n회의 원문\n" + source
+            with self.assertRaises(Uncertain):
+                save_managed_page(api, key, "안건", body, state, lambda: None)
+            with self.assertRaises(Review):
+                recover_meeting(scope, store, api, docs.path, source, confirm_absent=False)
+            with self.assertRaises(Review):
+                recover_meeting(scope, store, api, docs.path, permalink(channel, ts(3)), confirm_absent=True)
+            self.assertIsNone(store.next())
+            recover_meeting(scope, store, api, docs.path, source, confirm_absent=True)
+            self.assertEqual("pending", docs.receipt(submit)["state"])
+            self.assertEqual("blocked", docs.receipt(peer)["state"])
+            self.assertEqual("event", store.next()["id"])
+            with self.assertRaises(Uncertain):
+                save_managed_page(api, key, "안건", body, state, lambda: None)
+            with self.assertRaises(Uncertain):
+                save_managed_page(api, key, "안건", body, {}, lambda: None)
+            self.assertEqual(2, api.create.call_count)
+            api.locate.return_value = ("original", "page-url", None, None)
+            recover_meeting(scope, store, api, docs.path, source, confirm_absent=True)
+            self.assertEqual("original", store.get("meeting_original", source)["page"])
+            self.assertNotIn("retry_authorized", store.get("meeting_original", source))
+
+    def test_catalog_configuration_preserves_existing_records_scope(self):
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        previous = Scope.read(config)
+        source = "00000000000000000000000000000002"
+        config["records"]["meeting_data_source_id"] = source
+        current = Scope.read(config)
+        self.assertEqual(previous.version, current.version)
+        self.assertEqual("00000000-0000-0000-0000-000000000002", current.meeting_data_source_id)
+        config["records"]["meeting_data_source_id"] = config["records"]["notion_parent_id"]
+        with self.assertRaises(ValueError):
+            Scope.read(config)
+
+    def test_one_home_row_for_role_documents_and_decisions_in_both_orders(self):
+        parent = "00000000-0000-0000-0000-000000000001"
+        catalog = "00000000-0000-0000-0000-000000000002"
+        stamp = ts(1)
+        source = permalink(CHANNEL, stamp)
+        key = f"RC-{CHANNEL}-{stamp}"
+        footer = "\n\n회의 원문\n" + source
+        title = "자료 선정"
+        discussion_title = "어떤 자료부터 볼까요 — 회의 자료와 회의록"
+        first = "핵심 요약\n기존 범위\n\n확정 결정\nv1 · A" + footer
+        second = "핵심 요약\n새 범위\n\n확정 결정\nv2 · B\n\n결정 변경 이력\nv1 · A\nv2 · B" + footer
+        evidence = discussion_title + "\n\n역할별 검토 자료\n코치 의견과 자료" + footer
+
+        def readable(block_id, value):
+            for span in value["paragraph"]["rich_text"]:
+                span["plain_text"] = span["text"]["content"]
+            return {"id": block_id, **value}
+
+        for location, paper_first in product((catalog, None), (False, True)):
+            with self.subTest(location=location, paper_first=paper_first):
+                api = Notion(parent, "example", location)
+                directory = TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                ledger = Path(directory.name) / "state.sqlite3"
+                api.catalog_store = Store(ledger)
+                api.meeting_team = "TTEST"
+                pages, blocks = {}, {}
+                query_visible = True
+                def request(method, path, data=None):
+                    if path.endswith("/query"):
+                        self.assertIn({"property": "원본 URL", "url": {"equals": source}}, data["filter"]["or"])
+                        return {"results": list(pages.values()) if query_visible else []}
+                    if method == "POST" and path == "pages":
+                        self.assertFalse(pages, "a second page was created")
+                        p = data["properties"]
+                        if location:
+                            self.assertEqual({"type": "data_source_id", "data_source_id": catalog}, data["parent"])
+                            self.assertEqual(("회의", "운영 자료", source), (p["일정 구분"]["select"]["name"],
+                                             p["표시"]["select"]["name"], p["원본 URL"]["url"]))
+                        else:
+                            self.assertEqual({"type": "page_id", "page_id": parent}, data["parent"])
+                        pages["page"] = {"id": "page", "parent": data["parent"], "properties": p, "url": "test-page"}
+                        blocks["first"] = readable("first", data["children"][0])
+                        raise Uncertain("created, acknowledgement lost")
+                    if method == "GET" and path == "pages/page":
+                        return pages["page"]
+                    if path == "blocks/page/children":
+                        self.assertNotIn("added", blocks, "second managed section was duplicated")
+                        blocks["added"] = readable("added", data["children"][0])
+                        raise Uncertain("appended, acknowledgement lost")
+                    if method == "PATCH" and path.startswith("blocks/"):
+                        target = path.removeprefix("blocks/")
+                        self.assertIn(target, blocks)
+                        blocks[target] = readable(target, data)
+                        return {}
+                    self.fail((method, path))
+
+                records, papers = {}, {}
+                api.request = Mock(side_effect=request)
+                def children(target):
+                    if target == parent:
+                        return [{"id": "page", "type": "child_page", "child_page": {
+                            "title": p["properties"]["title"]["title"][0]["text"]["content"]}}
+                            for p in pages.values() if not location and query_visible]
+                    return list(blocks.values())
+                api.children = children
+                paper = DiscussionPage(api, discussion_title, source, papers)
+                def decision(value):
+                    save_managed_page(api, key, title, value, records, lambda: None)
+                def submission():
+                    save_managed_page(paper, source, discussion_title, evidence, papers, lambda: None)
+                actions = (submission, lambda: decision(first)) if paper_first else (lambda: decision(first), submission)
+                with self.assertRaises(Uncertain):
+                    actions[0]()
+                query_visible = False
+                api.catalog_store = Store(ledger)
+                with self.assertRaises(Uncertain):
+                    actions[1]()
+                query_visible = True
+                actions[0]()
+                with self.assertRaises(Uncertain):
+                    actions[1]()
+                actions[1]()
+                blocks["editor"] = readable("editor", paragraph("사람이 남긴 확인 사항"))
+                decision(second)
+                decision(second)
+                submission()
+                self.assertEqual("page", records["page"])
+                self.assertEqual("page", papers["page"])
+                self.assertEqual(evidence, paper.locate(source)[3])
+                self.assertEqual(second, api.locate(key, title, "page")[3])
+                self.assertEqual("사람이 남긴 확인 사항", stored_text(blocks["editor"]))
+                self.assertEqual(not location, any(source in stored_text(block) for block in blocks.values()))
+                self.assertEqual(3, len(blocks))
+                self.assertEqual({"page": "page", "team": "TTEST", "parent": parent, "catalog": location},
+                                 api.catalog_store.get("meeting_original", source))
+                api.meeting_team = "TOTHER"
+                with self.assertRaises(Review):
+                    decision(second)
+
+    def test_parent_mode_recovery_requires_original_workspace_location_and_one_absence_confirmation(self):
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        config["records"]["approved"] = True
+        scope = Scope.read(config)
+        self.assertIsNone(scope.meeting_data_source_id)
+        source, key = permalink(CHANNEL, ts(1)), f"RC-{CHANNEL}-{ts(1)}"
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "records.sqlite3")
+            queue = Path(directory) / "documents.sqlite3"
+            api = Notion(scope.notion_parent, "example")
+            api.catalog_store, api.meeting_team = store, scope.slack["team_id"]
+            api.locate = Mock(return_value=None)
+            api.create = Mock(side_effect=Uncertain("unknown"))
+            def create():
+                save_managed_page(api, key, "범위 선택", "핵심 요약\nA\n\n회의 원문\n" + source, {}, lambda: None)
+            with self.assertRaises(Uncertain):
+                create()
+            other = replace(scope, slack={**scope.slack, "team_id": "TOTHER"})
+            with self.assertRaises(Review):
+                recover_meeting(other, store, api, queue, source, confirm_absent=True)
+            moved = Notion("00000000-0000-0000-0000-000000000042", "example")
+            with self.assertRaises(Review):
+                recover_meeting(scope, store, moved, queue, source, confirm_absent=True)
+            with self.assertRaises(Review):
+                recover_meeting(scope, store, api, queue, source, confirm_absent=False)
+            with self.assertRaises(Uncertain):
+                create()
+            self.assertEqual(1, api.create.call_count)
+            recover_meeting(scope, store, api, queue, source, confirm_absent=True)
+            with self.assertRaises(Uncertain):
+                create()
+            with self.assertRaises(Uncertain):
+                create()
+            self.assertEqual(2, api.create.call_count)
+
+    def test_parent_mode_reads_pre_binding_checkpoints_before_adopting_or_creating(self):
+        from Agent.Common.meeting_documents import MeetingDocuments
+        config = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        config["records"]["approved"] = True
+        scope = Scope.read(config)
+        stamp = ts(1)
+        source, key = permalink(CHANNEL, stamp), f"RC-{CHANNEL}-{stamp}"
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "records.sqlite3")
+            docs = MeetingDocuments(Path(directory) / "documents.sqlite3")
+            api = Notion(scope.notion_parent, "example")
+            api.catalog_store, api.meeting_team = store, scope.slack["team_id"]
+            api.original_history = lambda url: historical_original(scope, store, docs.path, url)
+            api.locate, api.create = Mock(return_value=None), Mock()
+            body = "핵심 요약\n결정\n\n회의 원문\n" + source
+            with docs.db() as db:
+                db.execute("INSERT INTO pages VALUES(?,?,?,?)",
+                           (api.meeting_team, CHANNEL, stamp, '{"creating":true}'))
+            def save(state):
+                save_managed_page(api, key, "첫 결정", body, state, lambda: None)
+            with self.assertRaises(Uncertain):
+                save({})
+            api.create.assert_not_called()
+            store.put("meeting_original", source, {})
+            with docs.db() as db:
+                db.execute("UPDATE pages SET data=?", ('{"page":"old-paper"}',))
+            store.put("lead_meeting", key, {"page": "old-decision"})
+            with self.assertRaises(Review):
+                save({})
+            store.put("lead_meeting", key, {})
+            # The parent's listing can lag while the old role queue still has a verified id.
+            api.locate.side_effect = lambda _key, _title, page=None: (
+                ("old-paper", "original", "decision-block", body) if page == "old-paper" else None)
+            state = {}
+            save(state)
+            self.assertEqual("old-paper", state["page"])
+            self.assertEqual("old-paper", store.get("meeting_original", source)["page"])
+            api.create.assert_not_called()
+
+    def test_existing_original_can_move_without_changing_ids_or_adopting_an_index_row(self):
+        parent = "00000000-0000-0000-0000-000000000001"
+        catalog = "00000000-0000-0000-0000-000000000002"
+        api = Notion(parent, "example", catalog)
+        source = permalink(CHANNEL, ts(1))
+        key = f"RC-{CHANNEL}-{ts(1)}"
+        value = "핵심 요약\n당시 결정\n\n회의 원문\n" + source
+        original = {"id": "original", "parent": {"page_id": parent}, "url": "test-page"}
+        index = {"id": "index", "parent": {"data_source_id": catalog}, "url": "test-index",
+                 "properties": {"원본 URL": {"url": "test-page"}}}
+        rows = [index]
+        old = [{"type": "child_page", "id": "original", "child_page": {"title": "예전 제목"}}]
+        sections = {"original": [{"id": "main", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": value}]}}],
+                    "index": [{"type": "link_to_page", "id": "link"}], parent: old}
+        api.children = lambda target: sections[target]
+        def get(method, path, data=None):
+            if path.endswith("/query"):
+                return {"results": rows}
+            return {"pages/original": original, "pages/index": index}[path]
+        api.request = get
+        paper = DiscussionPage(api, "다른 표시 제목 — 회의 자료와 회의록", source, {})
+        self.assertEqual(("original", "test-page", None, None), paper.locate(source))
+        old.clear()
+        original.update(parent={"type": "data_source_id", "data_source_id": catalog},
+                        properties={"원본 URL": {"url": source}})
+        rows.append(original)
+        self.assertEqual(("original", "test-page", "main", value), api.locate(key, "예전 제목", "original"))
+        self.assertEqual("original", paper.locate(source)[0])
+        # Another page explicitly claiming this source cannot be silently adopted as its original.
+        index["properties"]["원본 URL"]["url"] = source
+        with self.assertRaises(Review):
+            paper.locate(source)
     def test_saved_identity_survives_rename_and_preserves_editorial_sections(self):
         parent = "00000000-0000-0000-0000-000000000001"
         api = Notion(parent, "example")
@@ -621,7 +1061,12 @@ class NotionContractTests(unittest.TestCase):
         self.assertEqual("담당자 검토와 근거", store[page][0]["paragraph"]["rich_text"][0]["plain_text"])
         store[parent] = [{"id": page, "type": "child_page", "child_page": {"title": title}}]
         self.assertEqual(page, api.locate(key, title)[0])
+        self.assertEqual(page, DiscussionPage(api, "참여자 검토 — 회의 자료와 회의록", source, {}).locate(source)[0])
         self.assertIsNone(api.locate("RC-CEXAMPLE-1000000000.000002", title))
+        wrong = permalink(CHANNEL, ts(9))
+        for body in ("참고할 다른 회의\n회의 원문\n" + source, "핵심 요약\n다른 회의\n회의 원문\n" + wrong):
+            store[page][1]["paragraph"]["rich_text"] = [{"plain_text": body}]
+            self.assertIsNone(api.locate(key, title))
 
     def test_single_worker_lock_and_release(self):
         with TemporaryDirectory(dir=FOLDER / ".runtime") as directory:
@@ -644,6 +1089,24 @@ class NotionContractTests(unittest.TestCase):
 
 
 class EntryTests(unittest.TestCase):
+    def test_both_official_locations_use_the_same_durable_original_store(self):
+        settings = tomllib.loads((FOLDER / "settings.example.toml").read_text(encoding="utf-8"))
+        settings["records"]["approved"] = True
+        for is_catalog in (False, True):
+            if is_catalog:
+                settings["records"]["meeting_data_source_id"] = "00000000000000000000000000000002"
+            with self.subTest(is_catalog=is_catalog), TemporaryDirectory() as directory, patch.multiple(
+                    entry, RUNTIME=Path(directory), LOG=logging.Logger("records-test"),
+                    RotatingFileHandler=Mock(return_value=logging.NullHandler()),
+                    read_settings=Mock(return_value=settings), Slack=Mock(), Model=Mock(), connect=Mock(),
+                    require_catalog=Mock(), Sheets=Mock(), Notion=Mock(), GitRecords=Mock(), Worker=Mock(),
+                    value=Mock(return_value="example")):
+                self.assertEqual(0, entry.main(["serve", "--codex", "example-codex"]))
+                worker_args = entry.Worker.call_args.args
+                self.assertIs(worker_args[6], entry.Notion.return_value)
+                self.assertIs(worker_args[6].catalog_store, worker_args[1])
+                self.assertEqual(settings["slack"]["team_id"], worker_args[6].meeting_team)
+
     def test_meeting_mention_in_both_worker_modes_stays_out_of_official_records(self):
         for workspace_only in (True, False):
             with self.subTest(workspace_only=workspace_only), TemporaryDirectory() as directory:
