@@ -1,6 +1,6 @@
-# Windows에서 포지션 분석 Slack 봇 실행하기
+# Windows에서 Position_Analyst 실행하기
 
-역할과 산출물은 [운영지침](OPERATIONS.md), 확인 결과는 [검증 기록](VERIFICATION.md)에 있다.
+요구사항과 대안별 근거를 비교하고, 제약이 바뀌면 어떤 선택이 유리한지 갱신한다. 채용 제안 분석에는 기존 전문 형식을 사용한다. [운영지침](OPERATIONS.md) · [검증 기록](VERIFICATION.md)
 
 매니페스트의 앱·봇 표시 이름은 **Position_Analyst**, 기본 채널은 비공개 **#position-analyst**다. 해당 채널에서 설정한 Slack 사용자만 분석을 요청할 수 있다. 앱과 채널은 각 ID로 식별한다. 분석 규칙은 [운영지침](OPERATIONS.md)을 사용한다.
 
