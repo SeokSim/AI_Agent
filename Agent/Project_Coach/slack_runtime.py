@@ -183,7 +183,9 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
         from Agent.Project_Lead.release_queue import ReleaseQueue
 
         releases = ReleaseQueue(runtime / "releases.sqlite3")
-    workspace = WorkspaceTools(role, runtime, service.client, service.scope) if listening else None
+    read_handler = service.receive_conversation if listening and role == "Project_Lead" else None
+    workspace = (WorkspaceTools(role, runtime, service.client, service.scope, read_handler=read_handler)
+                 if listening else None)
     mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable) if listening else None
     socket, hello, valid = socket_client(service.client, app_token, service.scope)
     wake = threading.Event()
