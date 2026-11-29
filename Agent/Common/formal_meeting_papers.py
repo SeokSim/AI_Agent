@@ -27,6 +27,15 @@ def opinion_document(data, fields):
                      f"\n\n근거\n{source}\n{fields['evidence']}")}
 
 
+def finding_preview(text, label):
+    """Keep whole sentences in Slack; the full finding is available in the role paper."""
+    compact = " ".join(text.split())
+    if len(compact) <= 200:
+        return compact
+    first = re.split(r"(?<=[.!?。！？])\s+", compact, maxsplit=1)[0]
+    return first if len(first) <= 200 else f"{label}의 상세 내용은 역할 문서에 있습니다."
+
+
 def unversioned_paper(role, data, channel, work, executable, generate, *, project_sources=None, owner_brief=""):
     root = permalink(channel, data["thread_ts"])
     task = "\n".join(str(data.get(k, "")) for k in
@@ -49,7 +58,8 @@ def unversioned_paper(role, data, channel, work, executable, generate, *, projec
         sources = project_sources
     findings = {}
     def review(author, guide, context, spec):
-        guide += (" 이견은 disagreement, 일정·범위 영향은 impact에 각 150자 이내로 쓴다. "
+        guide += (" 이견은 disagreement, 일정·범위 영향은 impact에 핵심 판단부터 쓴다. "
+                  "해당 사항을 판단할 근거가 없으면 그 항목은 빈 문자열로 둔다. "
                   "특정 자료를 검토하라는 요청에 자료명이 적힌 것만으로 읽었다고 하지 않는다. "
                   "확인에 필요한 파일·문서 본문이 제공되지 않으면 gaps의 source_material에 표시한다.")
         if project_sources is not None:
@@ -58,11 +68,12 @@ def unversioned_paper(role, data, channel, work, executable, generate, *, projec
                       "최종 문서나 외부 제출에 대한 사용자 확정을 대신하지 않는다.")
         fields = {**spec["properties"], "disagreement": STRING, "impact": STRING}
         result = generate(author, guide, context, schema(fields))
-        for key in ("disagreement", "impact"):
+        for key, empty in (("disagreement", "별도 이견이 제시되지 않았습니다."),
+                           ("impact", "일정·범위에 미치는 영향은 제시되지 않았습니다.")):
             value = result.get(key)
-            if not isinstance(value, str) or not 0 < len(value.strip()) <= 200:
-                raise MissingMaterial("이견과 일정·범위 영향을 확인해야 합니다.")
-            findings[key] = value.strip()
+            if value is not None and not isinstance(value, str):
+                raise RuntimeError("검토 결과의 이견·영향 항목은 텍스트여야 합니다.")
+            findings[key] = (value or "").strip() or empty
         return result
 
     doc = write_paper(role, "material", sources, task, review)
@@ -72,7 +83,9 @@ def unversioned_paper(role, data, channel, work, executable, generate, *, projec
     body, _, evidence = doc["body"].rpartition("\n\n근거\n")
     doc["body"] = (f"{body}\n\n이견\n{findings['disagreement']}\n\n일정·범위 영향\n{findings['impact']}"
                    f"\n\n근거\n{evidence}")
-    fields = {"conclusion": doc["summary"][:250], "evidence": evidence[:200], **findings}
+    fields = {"conclusion": doc["summary"][:250], "evidence": evidence[:200],
+              "disagreement": finding_preview(findings["disagreement"], "이견"),
+              "impact": finding_preview(findings["impact"], "일정·범위 영향")}
     if project_sources is not None:
         fields["evidence"] = f"지정된 원문 {len(sources)}건의 본문과 근거를 대조했습니다. 상세 근거는 역할 문서에 있습니다."
     return doc, fields
