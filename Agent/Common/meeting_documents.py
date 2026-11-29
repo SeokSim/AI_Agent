@@ -36,6 +36,9 @@ def save_section(notion, state, key, entry, checkpoint):
     anchors = state.setdefault("sections", {})
     if key in anchors:
         return
+    if "revises_url" in entry:
+        save_role_revision(notion, state, key, entry, checkpoint)
+        return
     heading = section_title(entry)
     page_id = state["page"]
     pending = state.get("adding_section")
@@ -81,6 +84,59 @@ def section_url(state, key):
     if is_role_page(state["entries"][key]):
         return "https://app.notion.com/p/" + state["sections"][key].replace("-", "")
     return state["url"].split("#", 1)[0] + "#" + state["sections"][key].replace("-", "")
+
+
+def save_role_revision(notion, state, key, entry, checkpoint):
+    """Append a verified edition to the role's original page without disturbing reader edits."""
+    from Agent.Common.meeting_role_papers import blocks_match, paper_blocks
+    from Agent.Records_Coordinator.notion import rich_text
+
+    anchors, entries = state["sections"], state["entries"]
+    originals = [k for k in anchors if is_role_page(entries[k]) and "revises_url" not in entries[k]
+                 and all(entries[k].get(f) == entry.get(f) for f in ("role", "project", "topic"))
+                 and section_url(state, k) == entry["revises_url"]]
+    if len(originals) != 1 or not is_role_page(entry) or not entry.get("revision_instruction"):
+        raise Review("같은 안건에서 이 역할이 작성하고 저장을 확인한 원본 자료를 지정해 주세요.")
+    page_id = anchors[originals[0]]
+    verify_parent(notion, page_id, state["page"])
+    attempts = state.setdefault("paper_revisions", {})
+    if any(other != key and entries[other].get("revises_url") == entry["revises_url"] for other in attempts):
+        raise Uncertain("같은 역할 문서의 앞선 수정본을 먼저 확인해야 합니다.")
+    pending = attempts.get(key)
+    actual = list(notion.children(page_id))
+    editions = sum(1 for k in anchors if entries[k].get("revises_url") == entry["revises_url"])
+    label = f"수정본 {editions + 1} · {entry['heading']}"
+    expected = [{"type": "heading_2", "heading_2": {"rich_text": rich_text(label)}}, *paper_blocks(entry)]
+    if len(expected) > 100:
+        raise Review("수정본이 한 번에 게시할 수 있는 100개 블록을 넘습니다. 내용을 나눠 주세요.")
+    if not pending:
+        pending = {"prior": [b["id"] for b in actual], "label": label}
+        attempts[key] = pending
+        checkpoint()
+        try:
+            notion.request("PATCH", f"blocks/{page_id}/children", {"children": expected})
+        except Review:
+            attempts.pop(key)
+            checkpoint()
+            raise
+        actual = list(notion.children(page_id))
+    else:
+        expected[0]["heading_2"]["rich_text"] = rich_text(pending["label"])
+    prior = set(pending["prior"])
+    groups = []
+    for i, block in enumerate(actual):
+        if block["id"] in prior or block["type"] != "heading_2":
+            continue
+        group = actual[i:i + len(expected)]
+        if len(group) == len(expected) and all(b["id"] not in prior for b in group) and blocks_match(notion, group, expected):
+            groups.append(group)
+    if len(groups) > 1:
+        raise Review("같은 자료에 동일한 수정본이 여러 개 있습니다. 원본 블록을 확인해 주세요.")
+    if not groups:
+        raise Uncertain("Notion에서 수정본의 본문과 링크를 다시 확인해야 합니다.")
+    anchors[key] = page_id
+    attempts.pop(key)
+    checkpoint()
 
 
 def first_recorded_decision(records, row, page_id):
@@ -223,7 +279,9 @@ class MeetingDocuments:
             if pending:
                 save_section(notion, state, pending, entries[pending], checkpoint)
             for key in ordered:
-                save_section(notion, state, key, entries[key], checkpoint)
+                if "revises_url" not in entries[key] or key == row["id"]:
+                    save_section(notion, state, key, entries[key], checkpoint)
+            ordered = [key for key in ordered if key in state["sections"]]
             block_ids = {block["id"] for block in notion.children(state["page"])}
             for key, target in state["sections"].items():
                 if target not in block_ids:
@@ -237,8 +295,11 @@ class MeetingDocuments:
                 sections.extend(["회의 정리", document_text(latest.get("summary") or latest["heading"])])
             sections.append("역할별 검토 자료")
             first_decision = first_recorded_decision(records, row, state["page"])
+            latest_papers = {state["sections"][key]: key for key in ordered if is_role_page(entries[key])}
             for key in ordered:
                 entry = entries[key]
+                if is_role_page(entry) and latest_papers[state["sections"][key]] != key:
+                    continue
                 label = section_title(entry).translate(str.maketrans({"|": "·", "<": "〈", ">": "〉"}))[:230]
                 link = publication_time(entry, first_decision) + f"<{section_url(state, key)}|{label}>"
                 if (is_role_page(entry) or entry["kind"] == "peer_review") and entry.get("summary"):
@@ -260,7 +321,8 @@ class MeetingDocuments:
                        else "Notion 연결이 지연되어 저장을 다시 확인합니다.")
             with self.db() as db:
                 if (isinstance(error, Uncertain) and row["attempts"] >= 5
-                        and any(state.get(key) for key in ("creating", "adding_managed", "adding_section"))):
+                        and (row["id"] in state.get("paper_revisions", {}) or
+                             any(state.get(key) for key in ("creating", "adding_managed", "adding_section")))):
                     message = "Notion의 회의 페이지 또는 역할 자료 생성 여부를 확인해야 합니다."
                     db.execute("UPDATE submissions SET state='blocked',error=? WHERE id=?", (message, row["id"]))
                 else:

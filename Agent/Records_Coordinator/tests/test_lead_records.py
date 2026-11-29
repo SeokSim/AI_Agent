@@ -176,7 +176,7 @@ class LeadRecordsTests(unittest.TestCase):
         self.assertFalse(self.worker.process())
         self.assertEqual((0, 0, 0), (self.notion.creates, self.sheets.writes, len(self.slack.posts)))
 
-    def test_bot_kickoff_requires_matching_local_opener_and_owner_decision_before_recording(self):
+    def verify_owner_kickoff(self, owner_text):
         self.approval_database()
         event = self.add_handoff(1, confirmed="검토 결과를 채택", option_lines="A · 검토 결과를 채택\nB · 수정 요청")
         payload = event["event"]["metadata"]["event_payload"]
@@ -185,7 +185,7 @@ class LeadRecordsTests(unittest.TestCase):
         messages = self.slack.messages[ROOT]
         root = messages[0]
         human = next(m for m in messages if m["ts"] == ts(11))
-        human["text"] = "검토 결과를 채택할게"
+        human["text"] = owner_text
         wire = {"event_type": "lead_project_conversation_v1", "event_payload": {"project_id": PROJECT,
                 "approval_ts": ts(100), "delivery_id": "kickoff-P-123"}}
         root.update(user="ULEAD", bot_id="BLEAD", app_id="ALEAD", text="검토 업무 회의", metadata=wire)
@@ -212,6 +212,12 @@ class LeadRecordsTests(unittest.TestCase):
         self.worker.intake({**event, "event_id": "EvReplay"})
         self.worker.process()
         self.assertEqual((1, 1), (self.notion.creates, self.sheets.writes))
+
+    def test_bot_kickoff_requires_matching_local_opener_and_owner_decision_before_recording(self):
+        self.verify_owner_kickoff("검토 결과를 채택할게")
+
+    def test_owner_adopts_and_requests_writing_in_one_real_reply(self):
+        self.verify_owner_kickoff("해당 자료로 채택할게 작성을 진행해줘")
 
     def test_home_numbers_and_latest_summary_follow_verified_handoff_and_preserve_reader_edits(self):
         self.notion = HomeNotion()

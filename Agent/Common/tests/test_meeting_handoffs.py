@@ -84,7 +84,7 @@ class ReviewHandoffTest(unittest.TestCase):
             key = page_id.replace("-", "")
             fetched.append(key)
             self.assertEqual(notion.parents[key], root)
-            body = " ".join(fixture.stored_text(block) for block in notion.sections[key])
+            body = notion.page_text(key)
             return {"name": notion.pages[key][0], "text": body, "url": url}
         with patch("Agent.Common.meeting_peer_review.read_notion_material", side_effect=read):
             for role in self.questions:

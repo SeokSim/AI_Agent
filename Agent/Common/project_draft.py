@@ -27,6 +27,7 @@ FORM_PARAGRAPH = "startIndex,endIndex,paragraph(elements(startIndex,textRun(cont
 FORM_FIELDS = ("documentId,revisionId,tabs(tabProperties/tabId,documentTab/body/content("
                f"{FORM_PARAGRAPH},table(rows,columns,tableRows(tableCells(tableCellStyle(rowSpan,columnSpan),"
                f"content({FORM_PARAGRAPH},table))))))")
+REVISION_FIELDS = FORM_FIELDS.replace("textStyle/foregroundColor", "textStyle")
 
 WRITE_FAILURE = {
     "approval_denied": "검토본 편집의 승인이 거절됐습니다. 같은 요청을 다시 전송하지 않습니다.",
@@ -89,8 +90,9 @@ def _direct_read(tool, args, runtime, executable):
     """Use an ephemeral read-only Codex app-server session without starting a model turn."""
     identifier, fields = {"get_file_metadata": ("fileId", METADATA_FIELDS),
                           "get_document": ("document_id", FORM_FIELDS)}[tool]
+    allowed_fields = {fields, REVISION_FIELDS} if tool == "get_document" else {fields}
     if (not isinstance(args.get(identifier), str) or not FILE_ID.fullmatch(args[identifier])
-            or args != {identifier: args[identifier], "fields": fields}):
+            or set(args) != {identifier, "fields"} or args["fields"] not in allowed_fields):
         raise MissingMaterial("지정한 Google Docs 문서와 허용된 조회 항목을 확인해 주세요.")
     model = Model(executable)
     flags = codex_args(False, drive_tool=tool)
@@ -254,6 +256,11 @@ def _db(runtime):
             document TEXT NOT NULL DEFAULT '', checks TEXT NOT NULL DEFAULT '[]', write_proof TEXT NOT NULL DEFAULT '')""")
         if "write_proof" not in {row["name"] for row in db.execute("PRAGMA table_info(drafts)")}:
             db.execute("ALTER TABLE drafts ADD COLUMN write_proof TEXT NOT NULL DEFAULT ''")
+        db.execute("""CREATE TABLE IF NOT EXISTS draft_revisions (
+            assignment TEXT NOT NULL, request_id TEXT NOT NULL, document TEXT NOT NULL,
+            instruction_hash TEXT NOT NULL, before_revision TEXT NOT NULL, checks TEXT NOT NULL,
+            requests TEXT NOT NULL, state TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(assignment,request_id))""")
     return db
 
 
@@ -266,6 +273,23 @@ def verified_draft(runtime, request_id, folder):
                           (request_id, folder)).fetchone()
     if item and FILE_ID.fullmatch(item[0]):
         return {"url": "https://docs.google.com/document/d/" + item[0] + "/edit", "title": item[1]}
+    return None
+
+
+def verified_draft_revision(runtime, assignment, folder, request_id):
+    path = Path(runtime) / "project-drafts.sqlite3"
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='draft_revisions'").fetchone():
+            return None
+        row = db.execute("""SELECT d.document,d.title,r.revision FROM drafts d JOIN draft_revisions r
+            ON r.assignment=d.assignment AND r.document=d.document WHERE d.assignment=? AND d.folder=?
+            AND d.state='verified' AND r.request_id=? AND r.state='verified'
+            AND r.revision<>r.before_revision AND r.revision<>'' AND json_array_length(r.checks)>0""",
+            (assignment, folder, request_id)).fetchone()
+    if row and FILE_ID.fullmatch(row[0]):
+        return {"url": "https://docs.google.com/document/d/" + row[0] + "/edit", "title": row[1], "revision": row[2]}
     return None
 
 
@@ -354,8 +378,8 @@ def _units(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def _read_form(document_id, runtime, executable):
-    args = {"document_id": document_id, "fields": FORM_FIELDS}
+def _read_form(document_id, runtime, executable, *, full_style=False):
+    args = {"document_id": document_id, "fields": REVISION_FIELDS if full_style else FORM_FIELDS}
     try:
         document = _call("get_document", args, runtime, executable)
     except DriveReadUncertain:

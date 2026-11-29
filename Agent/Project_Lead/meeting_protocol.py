@@ -162,7 +162,16 @@ def kickoff_decision_command(text, question_id, options):
     letter = re.fullmatch(r"([A-Z])(?:안)?(?:으로|로)\s*확정(?:하자|할게(?:요)?|합니다)[.!]?", text)
     if letter and letter[1] in options:
         return f"결정 {question_id} {letter[1]}"
-    if re.fullmatch(r"검토\s*결과(?:를)?\s*채택(?:할게(?:요)?|합니다|하자)[.!]?", text):
+    # Records independently applies this same whole-message grammar to the
+    # owner's original Slack reply. Quoted, negated and conditional decisions
+    # must not become approvals merely because they contain an acceptance verb.
+    subject = (r"(?:(?:저는|제가|나는|내가)\s*)?(?:(?:검토\s*결과|추천안|제안)(?:를|을)?|"
+               r"(?:(?:이|그|해당|제안한|검토한)\s*(?:자료|안|방향|내용|결과))(?:를|을|로|으로)?)\s*")
+    verb = r"(?:채택|확정|결정)"
+    write = (r"(?:(?:지원서|문서|검토본|초안)\s*)?(?:작성|수정)(?:을|를)?\s*"
+             r"(?:(?:이어서|계속)\s*)?(?:진행|시작|계속)?\s*해\s*(?:줘(?:요)?|주세요)")
+    if re.fullmatch(subject + verb + r"(?:(?:할게(?:요)?|합니다|하겠습니다|하자|합시다)"
+                    r"(?:[,.!，。]?\s+" + write + r")?|하고\s+" + write + r")[.!。！]?", text):
         if key := next((k for k, value in options.items() if value == "검토 결과를 채택"), None):
             return f"결정 {question_id} {key}"
     if item := re.fullmatch(r"확정\s*[:：]\s*(.{1,1200})", text, re.DOTALL):
@@ -176,13 +185,49 @@ def lead_control_text(text, lead):
     return re.sub(rf"^<@{re.escape(lead)}(?:\|[^<>]+)?>\s*", "", text.strip())
 
 
+def revision_requested(text):
+    if re.search(r"(?:하지|하진|하지는)\s*말|하지\s*마|하지\s*않|고치지\s*마|수정하지\s*않", text):
+        return False
+    return bool(re.search(r"(?:수정|반영|보완|고쳐|다듬|정리|바꿔|개선|추가|넣어|빼|줄여|늘려|나눠)"
+                          r"[^.!?。\n]{0,24}(?:줘|주세|부탁|해\s*보자|하자|필요)", text))
+
+
+def feedback_targets(text, meeting):
+    """Limit feedback to already identified, existing deliverables."""
+    if not revision_requested(text):
+        return []
+    originals = meeting.get("paper_results", {})
+    named = {role for role in ROLE_NAMES if role.casefold() in text.casefold()}
+    if re.search(r"직무\s*분석|포지션\s*분석", text):
+        named.add("Position_Analyst")
+    if re.search(r"지원서\s*검토|작성\s*담당", text):
+        named.add("Application_Writer")
+    linked = {role for role, item in originals.items() if item.get("paper_url") and item["paper_url"] in text}
+    named.update(linked)
+    targets = []
+    paper = linked or re.search(r"노션|notion|역할별\s*(?:문서|자료)|검토\s*자료", text, re.I)
+    if paper:
+        multiple = len(originals) == 1 or re.search(r"모두|전부|전체|각각|각\s*(?:역할|담당)|역할별|두\s*(?:문서|자료)|(?:자료|문서)들", text)
+        papers = named or (originals if multiple else ())
+        targets.extend((role, "revise_paper") for role in sorted(papers) if notion_url(originals.get(role, {}).get("paper_url")))
+    explicit_doc = re.search(r"구글\s*(?:독스|문서)|google\s*docs|docs\.google\.com/document", text, re.I)
+    if explicit_doc or not paper and re.search(r"지원서|검토본|초안|자소서", text):
+        if meeting.get("draft_folder") and meeting["results"].get("Application_Writer", {}).get("document_url"):
+            targets.append(("Application_Writer", "continue_draft"))
+    if not targets and len(named) == 1:
+        role = next(iter(named))
+        if notion_url(originals.get(role, {}).get("paper_url")):
+            targets.append((role, "revise_paper"))
+    return targets
+
+
 def kickoff_control(text):
     if text in ("회의 상태", "회의 종합", "자료 재확인"):
         return True
     if re.match(r"(?:결정|보류|수정|재개)\s+Q-[0-9-]+(?:\s|$)", text):
         return True
     choices = {key: "검토 결과를 채택" if key == "A" else "" for key in "ABCDE"}
-    return kickoff_decision_command(text, "Q-current", choices) != text
+    return kickoff_decision_command(text, "Q-current", choices) != text or revision_requested(text)
 
 
 def fields(text, allowed, repeated=()):

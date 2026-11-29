@@ -3,6 +3,7 @@
 import re
 
 from Agent.Common.workspace_tools import codex_args, notion_page_document
+from Agent.Common.slack_reply import title_link
 from Agent.Position_Analyst.evidence import collect
 from Agent.Project_Lead.meeting_protocol import MeetingInput, pre_read_spec
 from Agent.Records_Coordinator.codex_model import Model, STRING, schema
@@ -82,6 +83,9 @@ def write_paper(role, kind, sources, topic_request, generate):
              "부족한 점이 없으면 gaps는 빈 배열이다. 가상 사례에서 기준을 물으면 실제 사례 조사와 구분해 기준과 예시 자체를 작성한다. "
              "회의록이면 배경, 실제로 나온 역할별 의견·이견과 이유, 명시한 후속 작업을 정리한다. "
              "합의나 공식 결정을 만들어내지 않는다. 검토 제안을 보류로 분류하지 않는다. "
+             "본문은 핵심 판단을 먼저 쓰고 실제 확인, 근거의 한계와 미확인 내용을 알기 쉽게 설명한다. "
+             "여러 후보를 같은 기준으로 비교할 때는 2~4열의 표준 Markdown 표를 쓰고, 짧은 내용은 소제목이나 목록을 쓴다. "
+             "중복 설명과 장식용 이모티콘을 줄인다. "
              "URL과 기계 ID는 본문에 적지 않는다. 근거는 코드가 링크한다.")
     result = generate(role, guide, {"종류": kind, "요청": topic_request, "자료": sources}, spec)
     for key, limit in (("topic", 90), ("heading", 100), ("summary", 450), ("body", 9000)):
@@ -110,15 +114,15 @@ def write_paper(role, kind, sources, topic_request, generate):
             raise RuntimeError("자료의 근거를 원문과 대조할 수 없습니다.")
         source = sources[i]
         name = " ".join(source["name"].split())
-        if source.get("kind") == "notion":
+        if source.get("kind") in {"notion", "drive"} and source.get("url"):
             name = name.translate(str.maketrans({"|": "·", "<": "〈", ">": "〉"}))[:200]
-            label = f"<{source['url']}|{name}>"
+            label = title_link(name, source["url"])
         elif source.get("kind") == "attachment":
             label = "회의 첨부 · " + name
         elif not source.get("external"):
             label = name + "의 회의 발언"
         else:
-            label = name + " · " + source["url"]
+            label = name + (" · " + source["url"] if source.get("url") else "")
         basis = part.get("basis", "")
         if not isinstance(basis, str) or len(basis) > 450:
             raise RuntimeError("근거 요약의 형식을 확인할 수 없습니다.")

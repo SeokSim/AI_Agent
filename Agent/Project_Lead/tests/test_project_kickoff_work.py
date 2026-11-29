@@ -1,11 +1,13 @@
 """Durable role assignments on approved conversational kickoffs."""
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from Agent.Project_Lead.meeting_protocol import QUESTION, RECORD_REQUEST, ROLE_REQUEST
+from Agent.Project_Lead.meeting_protocol import QUESTION, RECORD_REQUEST, ROLE_REQUEST, feedback_targets, kickoff_decision_command
 from Agent.Project_Lead.meetings import Meetings
 from Agent.Project_Lead.tests import test_meetings as fixture
 
@@ -63,6 +65,125 @@ class KickoffWorkTests(unittest.TestCase):
         reply = case.respond("CNEW1", root, call, paper_url=url, paper_workflow=1, project_work=1, work_status="ready")
         case.service.receive(reply)
         case.run_pending()
+
+    def decision_with_draft(self):
+        case = self.case
+        _, root = self.kickoff()
+        self.verified_reply(root, "Position_Analyst", 1)
+        meeting = case.meeting(root)
+        meeting["draft_folder"] = self.folder
+        with case.flow.state.db() as db:
+            case.flow.save(db, meeting)
+        self.doc = "https://docs.google.com/document/d/demoDoc/edit"
+        with patch("Agent.Project_Lead.meetings.verified_draft", return_value={"url": self.doc}):
+            self.verified_reply(root, "Application_Writer", 2)
+        case.flow.roles["Records_Coordinator"] = {**fixture.ROLES["Records_Coordinator"], "projects": None}
+        return root
+
+    def test_natural_adoption_does_not_match_questions_conditions_or_reports(self):
+        options = {"A": "검토 결과를 채택"}
+        for text in ("해당 자료로 채택할게 작성을 진행해줘", "검토 결과를 채택할게", "이 안으로 채택합니다. 작성해 주세요",
+                     "이 안으로 확정할게요", "그 방향으로 결정할게", "이 자료로 결정하고 작성해줘"):
+            self.assertEqual(kickoff_decision_command(text, "Q-current", options), "결정 Q-current A")
+        for text in ("‘해당 자료로 채택할게’라고 하면 돼?", "이 자료로 채택할게요?", "맞으면 해당 자료로 채택할게",
+                     "내일 채택할지 논의하자", "채택하지 말자", "검토 결과를 채택할게라는 말을 들었어",
+                     "이 안으로 확정할게요, 단 나중에 확인되면", "그 방향으로 결정하고 나서 생각해보자", "이 자료로 결정하지 않겠어"):
+            self.assertEqual(kickoff_decision_command(text, "Q-current", options), text)
+
+    def test_feedback_preserves_question_and_issues_only_approved_role_tasks(self):
+        case = self.case
+        root = self.decision_with_draft()
+        original = case.meeting(root)
+        self.assertEqual(feedback_targets("직무 분석 노션의 표를 수정해줘", original), [("Position_Analyst", "revise_paper")])
+        self.assertEqual(feedback_targets("지원서 검토 노션의 근거 링크를 정리해줘", original), [("Application_Writer", "revise_paper")])
+        self.assertEqual(feedback_targets("구글 독스 검토본의 문장을 다듬어줘", original), [("Application_Writer", "continue_draft")])
+        self.assertEqual(feedback_targets("노션 문서를 수정해줘", original), [])
+        self.assertEqual(feedback_targets("노션 문서들을 수정하지 말아줘", original), [])
+        feedback = case.dispatch("CNEW1", "노션 문서들의 링크를 정리해줘", root)
+        case.service.receive(feedback)
+        case.run_pending()
+        current = case.meeting(root)
+        self.assertEqual(current["stage"], "decision")
+        self.assertEqual(current["decision_log"], [])
+        for key in ("question", "requests", "results", "paper_results"):
+            self.assertEqual(current[key], original[key])
+        actions = current["work_actions"]
+        self.assertEqual(sorted((item["role"], item["action"]) for item in actions.values()),
+                         [("Application_Writer", "revise_paper"), ("Position_Analyst", "revise_paper")])
+        self.assertEqual({item["owner_ts"] for item in actions.values()}, {feedback["event"]["ts"]})
+        case.dispatch("CNEW1", "어떻게 생각해?", root)
+        case.run_pending()
+        self.assertTrue(any("어떤 자료" in p["text"] for p in self.client.posts))
+        self.assertEqual(case.meeting(root)["work_actions"], actions)
+        case.dispatch("CNEW1", "해당 자료로 채택할게 작성을 진행해줘", root, user="UOTHER")
+        case.run_pending()
+        self.assertFalse(case.posts(RECORD_REQUEST, root))
+        answer = case.dispatch("CNEW1", "해당 자료로 채택할게 작성을 진행해줘", root)
+        case.run_pending()
+        case.restart()
+        self.enable_work()
+        case.service.receive(answer)
+        case.run_pending()
+        current = case.meeting(root)
+        self.assertEqual(current["decision_log"][0]["text"], answer["event"]["text"])
+        self.assertEqual(current["stage"], "confirmed")
+        self.assertEqual(len(current["decision_log"]), 1)
+        self.assertEqual(len(case.posts(RECORD_REQUEST, root)), 1)
+        continuation = [a for a in current["work_actions"].values() if a["action"] == "continue_draft"]
+        self.assertEqual(len(continuation), 1)
+        self.assertEqual(continuation[0]["owner_ts"], answer["event"]["ts"])
+        self.assertEqual(continuation[0]["document_url"], self.doc)
+        call = next(p for p in case.posts(ROLE_REQUEST, root)
+                    if p["metadata"]["event_payload"].get("work_action") == "continue_draft")
+        owner_ts = answer["event"]["ts"]
+        fields = dict(project_work=1, work_status="ready", work_action="continue_draft", owner_ts=owner_ts,
+                      draft_url=self.doc, draft_revision="after")
+        key = call["metadata"]["event_payload"]["request_id"]
+        with patch("Agent.Common.project_draft.verified_draft_revision", return_value=None):
+            case.respond("CNEW1", root, call, **fields)
+            case.run_pending()
+            self.assertEqual(case.meeting(root)["work_actions"][key]["state"], "proof_pending")
+        with patch("Agent.Common.project_draft.verified_draft_revision", return_value={"url": self.doc, "revision": "after"}):
+            case.respond("CNEW1", root, call, **{**fields, "owner_ts": root})
+            case.run_pending()
+            self.assertEqual(case.meeting(root)["work_actions"][key]["state"], "proof_pending")
+            case.respond("CNEW1", root, call, **fields)
+            case.run_pending()
+            self.assertEqual(case.meeting(root)["work_actions"][key]["state"], "answered")
+
+    def test_recovery_requires_unchanged_owner_and_original_question_and_applies_a_separate_pdf_once(self):
+        case = self.case
+        root = self.decision_with_draft()
+        question = case.posts(QUESTION, root)[0]
+        message = case.dispatch("CNEW1", "해당 자료로 채택할게 작성을 진행해줘", root)
+        with patch.object(case.flow, "user_reply"):
+            case.run_pending()  # Simulate the old receiver finishing the event without creating work.
+        source = message["event"]
+        resume = lambda **kw: case.flow.resume_project_decision("CNEW1", root, source["ts"], **kw)
+        for original in ({**source, "edited": {"ts": "1999999999.000001"}}, {**source, "user": "UOTHER"},
+                         {**source, "thread_ts": "1999999999.000001"}, {**source, "app_id": "AOTHER"}):
+            with patch.object(case.flow, "lookup_thread", return_value=[question, original]):
+                self.assertFalse(resume())
+        with patch.object(case.flow, "lookup_thread", return_value=[{**question, "edited": True}, source]):
+            self.assertFalse(resume())
+        with TemporaryDirectory() as folder, patch("Agent.Common.project_sources.ROOT", Path(folder)):
+            pdf = Path(folder) / "Project" / "최신 기준.pdf"
+            pdf.parent.mkdir()
+            pdf.write_bytes(b"%PDF-1.7 dummy data")
+            with patch.object(case.flow, "lookup_thread", return_value=[question, source]):
+                outside = Path(folder) / "다른 폴더.pdf"
+                with self.assertRaises(ValueError):
+                    resume(primary_source_ref=str(outside))
+                self.assertTrue(resume(primary_source_ref=str(pdf)))
+                self.assertFalse(resume(primary_source_ref=str(pdf)))
+            meeting = case.meeting(root)
+            self.assertEqual(len(meeting["decision_log"]), 1)
+            self.assertEqual(meeting["decision_log"][0]["text"], source["text"])
+            self.assertNotIn(str(pdf), str(meeting["decision_log"]))
+            action, = meeting["work_actions"].values()
+            self.assertEqual(action["primary_source_ref"], str(pdf))
+            self.assertEqual(action["source_authority"], "operator_amendment")
+            self.assertEqual(action["source_refs"], [self.folder, str(pdf)])
 
     def test_missing_static_config_starts_one_request_then_waits_for_verified_dependency(self):
         case = self.case
