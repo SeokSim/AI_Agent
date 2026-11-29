@@ -104,12 +104,26 @@ class MeetingReceiver:
         if any(role not in expected or any(expected[role].get(k) != value for k, value in member.items())
                for role, member in audience[0].items()):
             return None
+        if "work_action" in data:
+            action = meeting.get("work_actions", {}).get(data["request_id"], {})
+            if (data["work_action"] not in {"revise_paper", "continue_draft"}
+                    or data["work_action"] == "continue_draft" and self.role != "Application_Writer"
+                    or (action.get("role"), action.get("action"), action.get("owner_ts")) !=
+                       (self.role, data["work_action"], data.get("owner_ts"))
+                    or not matches(TS, action.get("owner_ts")) or not data["thread_ts"] < action["owner_ts"] < ts
+                    or not is_text(action.get("instruction"), 6000)
+                    or action.get("source_refs") != meeting.get("source_refs")
+                    or action.get("draft_folder") != meeting.get("draft_folder")
+                    or action.get("question_id") != (meeting.get("question") or {}).get("id")
+                    or (not reconcile and action.get("state") != "queued")):
+                return None
+        elif (meeting.get("requests", {}).get(self.role, {}).get("id") != data["request_id"]
+              or not reconcile and meeting.get("stage") not in {"roles", "followup"}):
+            return None
         if (project.get("owner") != owner or owner not in project.get("active_users", ())
                 or self.role not in project.get("roles", ()) or identity.get("app_id") != self.scope["app_id"]
                 or identity.get("bot_user_id") != self.scope["bot_user_id"]
                 or meeting.get("project") != data["project_id"] or meeting.get("project_work") != 1
-                or meeting.get("requests", {}).get(self.role, {}).get("id") != data["request_id"]
-                or (not reconcile and meeting.get("stage") not in {"roles", "followup"})
                 or metadata({"metadata": message}) != (ROLE_REQUEST, data)
                 or row[3] not in {"pending", "sending", "unknown", "sent"}
                 or (row[3] == "sent" and row[4] != ts)):
@@ -127,10 +141,12 @@ class MeetingReceiver:
             rows = db.execute("""SELECT o.channel,o.thread,o.slack_ts,o.metadata FROM lead_meetings m
                 JOIN lead_projects p ON p.channel=m.channel JOIN lead_outbox o ON o.channel=m.channel AND o.thread=m.thread
                 WHERE p.team=? AND p.phase='ready' AND json_extract(m.body,'$.project_work')=1
-                  AND json_extract(m.body,'$.stage') IN ('roles','followup') AND o.state='sent'
-                  AND json_extract(o.metadata,'$.event_type')=? AND o.delivery=json_extract(m.body,?)
+                  AND o.state='sent' AND json_extract(o.metadata,'$.event_type')=?
+                  AND ((json_extract(m.body,'$.stage') IN ('roles','followup') AND o.delivery=json_extract(m.body,?))
+                       OR EXISTS(SELECT 1 FROM json_each(m.body,'$.work_actions') a WHERE a.key=o.delivery
+                                 AND json_extract(a.value,'$.state')='queued' AND json_extract(a.value,'$.role')=?))
                   AND json_extract(o.metadata,'$.event_payload.recipient_app_id')=?""",
-                (self.scope["team_id"], ROLE_REQUEST, f"$.requests.{self.role}.id", self.scope["app_id"])).fetchall()
+                (self.scope["team_id"], ROLE_REQUEST, f"$.requests.{self.role}.id", self.role, self.scope["app_id"])).fetchall()
         for channel, thread, ts, raw in rows:
             data = json.loads(raw)["event_payload"]
             with self.store.db() as db:
@@ -229,8 +245,11 @@ class MeetingReceiver:
             return
         try:
             # A missing acknowledgement must never repeat the work or keep it from starting.
+            action = json.loads(row["body"]).get("work_action")
+            activity = {"continue_draft": "채택된 자료로 기존 Google Docs 검토본을 다듬고, 확인한 결과를 공유하겠습니다.",
+                        "revise_paper": "수정 의견을 기존 역할 Notion 문서에 반영하고 같은 문서의 링크를 공유하겠습니다."}
             message = self.client.chat_postMessage(channel=row['channel'], thread_ts=row['thread'],
-                text=f"*[접수] {self.role}*\n지정된 원본을 확인하고 맡은 검토 결과를 이 스레드에 공유하겠습니다.",
+                text=f"*[접수] {self.role}*\n" + activity.get(action, "지정된 원본을 확인하고 맡은 검토 결과를 이 스레드에 공유하겠습니다."),
                 unfurl_links=False, unfurl_media=False,
                 metadata=meta("agent_project_work_received_v1", role=self.role, request_id=row['request_id']))
             state = 'sent' if message.get('ts') else 'unknown'
@@ -384,6 +403,8 @@ class MeetingReceiver:
         work = Path(self.store.path).parent
         executable = self.executable
         generate = partial(structured, runtime=work, executable=executable)
+        if meeting is not None and "work_action" in data:
+            return self.prepare_owner_action(row, data, audience, meeting, generate)
         if meeting is not None:
             scope, saved = self.writer_checkpoint(row, data, meeting, audience)
             refs, sources, unavailable, draft, final = self.project_material(
@@ -467,6 +488,92 @@ class MeetingReceiver:
                                                  paper_phase=data.get("paper_phase", "papers"))
         return {"reply": reply, "document": doc, "stamp": scope_stamp(*audience)}
 
+    def prepare_owner_action(self, row, data, audience, meeting, generate):
+        from Agent.Common.project_sources import read_project_sources
+        from Agent.Common.project_draft_revision import continue_review_draft
+        from Agent.Project_Lead.meeting_protocol import lead_control_text
+        action = meeting["work_actions"][data["request_id"]]
+        author = self.scope["user_id"]
+        owner_ts = action["owner_ts"]
+        user_messages = self.client.conversations_replies(channel=row["channel"], ts=row["thread"], oldest=owner_ts,
+                                                           latest=owner_ts, inclusive=True, limit=15)["messages"]
+        if not any(m.get("user") == author and m.get("ts") == owner_ts and m.get("thread_ts") == row["thread"]
+                   and not any(m.get(k) for k in ("bot_id", "app_id", "edited", "hidden"))
+                   and m.get("subtype") in (None, "thread_broadcast")
+                   and action["instruction"] in (m.get("text", "").strip(),
+                                                 lead_control_text(m.get("text", ""), self.lead["bot_user_id"]))
+                   for m in user_messages):
+            raise MissingMaterial("이 스레드의 지정 사용자 원문에서 같은 수정·작성 요청을 확인할 수 없습니다.")
+        work = Path(self.store.path).parent
+        own = meeting.get("paper_results", {}).get(self.role) or meeting["results"].get(self.role, {})
+        paper_url = action.get("paper_url")
+        papers = self.documents.saved_papers(self.scope["team_id"], row["channel"], row["thread"])
+        if not paper_url or not any(p["role"] == self.role and p["url"] == paper_url and p["ts"] == own.get("request_ts")
+                                    for p in papers):
+            raise MissingMaterial("이 역할이 같은 안건에서 작성한 원래 Notion 문서를 확인해야 합니다.")
+        own_sources = read_project_sources([paper_url], runtime=work, executable=self.executable)
+        own_body = [s for s in own_sources if s.get("kind") == "notion" and s.get("text", "").strip()
+                    and paper_url in (s.get("url"), s.get("source_ref"))]
+        if len(own_body) != 1:
+            raise MissingMaterial("수정 대상 역할 문서의 실제 본문을 확인해야 합니다.")
+        stamp = scope_stamp(*audience)
+        fields = {k: data[k] for k in (*REQUEST_FIELDS, "work_action", "owner_ts")}
+        fields.update(role=self.role, project_work=1, work_status="ready", paper_workflow=1, paper_phase="papers")
+        if data["work_action"] == "revise_paper":
+            brief = ("기존 문서의 사실·근거·제약을 보존하며 아래 사용자 요청을 해당 역할의 기존 문서에 반영한다.\n"
+                     + action["instruction"])
+            doc, findings = unversioned_paper(self.role, data, row["channel"], work, self.executable, generate,
+                                             project_sources=own_body, owner_brief=brief)
+            doc.update(revises_url=paper_url, revision_instruction=action["instruction"])
+            reply = {"text": f"*[문서 수정] {self.role}*\n{doc['summary']}", "metadata": meta(ROLE_REPLY, **fields, **findings)}
+            return {"reply": reply, "document": doc, "stamp": stamp}
+        _, sources, _, draft, _ = self.project_material(row, meeting, data, resume_initial=True)
+        if not draft or draft["url"] != action.get("document_url"):
+            raise MissingMaterial("채택한 자료와 연결된 기존 검토본이 달라서 편집을 보류했습니다.")
+        instruction = action["instruction"]
+        primary = action.get("primary_source_ref")
+        if primary:
+            from Agent.Common.project_sources import MAX_BYTES, ROOT, SourceProblem, _local
+            if (action.get("source_authority") != "operator_amendment" or primary not in action["source_refs"]
+                    or Path(primary).suffix.lower() != ".pdf" or primary.startswith("https://")):
+                raise MissingMaterial("새 주자료가 이 안건의 지정된 로컬 PDF 범위에 없습니다.")
+            try:
+                candidate = _local(primary, ROOT)
+            except (OSError, SourceProblem) as error:
+                raise MissingMaterial("지정된 주자료 PDF의 프로젝트 위치를 확인할 수 없습니다.") from error
+            def original_pdf():
+                try:
+                    with candidate.open("rb") as stream:
+                        content = stream.read(MAX_BYTES + 1)
+                except OSError:
+                    return False
+                return len(content) <= MAX_BYTES and sha256(content).hexdigest() == action.get("primary_source_sha256")
+            if not original_pdf():
+                raise MissingMaterial("지정된 주자료 PDF와 승인된 파일 버전이 일치하지 않습니다.")
+            focus = read_project_sources([primary], runtime=work, executable=self.executable)
+            if len(focus) != 1 or not focus[0].get("text", "").strip() or not original_pdf():
+                raise MissingMaterial("지정된 주자료 PDF의 본문을 읽지 못했습니다.")
+            sources = [dict(focus[0], primary=True), *[s for s in sources if s.get("name") != focus[0]["name"]]]
+        def authorize_write():
+            current = self.project_assignment(row["channel"], row["message_ts"], data)
+            if (not current or current[1] != "sent"
+                    or current[0].get("work_actions", {}).get(data["request_id"]) != action
+                    or not self.approved_channel(row["channel"], audience) or not self.original_request(row, data)
+                    or self.bound_writer_draft(row, data, current[0], current[0]["source_refs"], work) != draft):
+                raise MissingMaterial("작성 준비 중 사용자 지시·자료·검토본 또는 채널 범위가 바뀌어 쓰기를 보류했습니다.")
+        result = continue_review_draft(assignment=data["agenda_id"] + ":" + self.role, request_id=data["request_id"],
+                                       folder=meeting["draft_folder"], draft=draft, instruction=instruction,
+                                       sources=[*sources, *own_body], runtime=work,
+                                       executable=self.executable, generate=generate, authorize_write=authorize_write)
+        fields.update(paper_url=paper_url, draft_url=result["url"], draft_revision=result["revision"],
+                      conclusion="채택한 자료로 기존 검토본의 서술형 문장을 수정했습니다.",
+                      evidence="회사 양식의 같은 문서에서 수정 후 버전과 변경한 문장을 다시 확인했습니다.",
+                      disagreement="최종 제출은 사용자의 판단에 따릅니다.", impact="기존 검토본에서 바로 확인할 수 있습니다.")
+        reply = {"text": f"*[작성 결과] {self.role}*\n{fields['conclusion']}\n"
+                 + title_link(result["title"], result["url"]) + " · " + title_link("검토 근거", paper_url),
+                 "metadata": meta(ROLE_REPLY, **fields), "_audience": stamp}
+        return {"verified_reply": reply}
+
     def attach_receipt(self, row, data, receipt):
         if receipt["state"] == "blocked":
             raise MissingMaterial("역할 문서 저장에 확인이 필요합니다. " + receipt["error"])
@@ -549,7 +656,10 @@ class MeetingReceiver:
                     raise
                 except RuntimeError as error:
                     raise MissingMaterial("자료 읽기나 근거 대조를 마치지 못했습니다. 원문 접근과 검토 범위를 확인해 주세요.") from error
-                state, response = "waiting_paper", encode(material)
+                if "verified_reply" in material:
+                    state, response = "ready", encode(material["verified_reply"])
+                else:
+                    state, response = "waiting_paper", encode(material)
             elif new == "checking_paper":
                 bundle = json.loads(response)
                 if bundle["stamp"] != scope_stamp(*audience):
@@ -580,6 +690,7 @@ class MeetingReceiver:
                                 f"{self.role} 사전 자료 확인 대기 · {row['request_id']}\n{error}")}
             if self.project_store and audience:
                 problem["metadata"] = meta(ROLE_REPLY, role=self.role, project_work=1, work_status="blocked",
+                    **{k: data[k] for k in ("work_action", "owner_ts") if k in data},
                     **{k: data[k] for k in REQUEST_FIELDS}, conclusion="자료 확인 대기", evidence="본문·근거 확인이 필요합니다.",
                     disagreement="검토 대기", impact="선행 검토가 끝나면 다음 역할이 이어갑니다.")
             if formal and audience:

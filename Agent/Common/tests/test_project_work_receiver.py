@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import unittest
+from hashlib import sha256
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -268,6 +269,113 @@ class ProjectWorkReceiverTest(unittest.TestCase):
         with closing(sqlite3.connect(self.projects)) as db:
             saved = json.loads(db.execute('SELECT body FROM lead_meetings WHERE id=?', (AGENDA,)).fetchone()[0])
         self.assertEqual(saved['source_refs'], originals)
+
+    def owner_action(self, role, kind, owner_ts, text, *, folder=None):
+        first = self.meeting['requests'][role].copy()
+        event = self.assign(role, depends=self.meeting['tasks'][role].get('depends', []), suffix='-next')
+        msg = event['event']
+        data = msg['metadata']['event_payload']
+        data.update(work_action=kind, owner_ts=owner_ts)
+        key = data['request_id']
+        self.meeting.update(stage='decision' if kind=='revise_paper' else 'confirmed', question=dict(id='Q-current'))
+        self.meeting['requests'][role] = first
+        action = dict(role=role, action=kind, owner_ts=owner_ts, instruction=text, question_id='Q-current',
+                      state='queued', source_refs=self.refs.copy(), draft_folder=folder,
+                      paper_url=self.meeting['results'][role]['paper_url'])
+        if kind=='continue_draft':
+            action['document_url'] = 'https://docs.google.com/document/d/exampleDoc/edit'
+        self.meeting['work_actions'] = {key:action}
+        with closing(sqlite3.connect(self.projects)) as db, db:
+            db.execute('UPDATE lead_meetings SET body=?', (json.dumps(self.meeting),))
+            db.execute('UPDATE lead_outbox SET metadata=? WHERE delivery=?', (json.dumps(msg['metadata']),key))
+        return event
+
+    def test_decision_wait_role_revision_pins_owner_and_original_notion_page(self):
+        engine = self.engine(ANALYST)
+        first = self.assign(ANALYST)
+        engine.accept(first)
+        self.drain(engine)
+        page = self.slack.posts[-1]['metadata']['event_payload']['paper_url']
+        self.meeting['results'][ANALYST] = dict(paper_url=page, request_ts=first['event']['ts'])
+        text = '제 담당 Notion 문서의 근거를 표로 비교해 주세요.'
+        ts = str(int(self.slack.messages[-1]['ts'].split('.')[0])+1) + '.111111'
+        owner = dict(channel=CHANNEL,thread_ts=ROOT,ts=ts,user='U99',text=text)
+        self.slack.messages.append(owner)
+        event = self.owner_action(ANALYST,'revise_paper',ts,text)
+        self.assertTrue(engine.accept(event))
+        self.read.return_value = [dict(name='원본 자료', kind='notion', url=page, text='담당 역할의 원래 판단과 근거입니다.', external=True)]
+        self.slack.identity = ROLES[ANALYST]
+        for _ in range(4):
+            engine.process_next()
+            with engine.db() as db:
+                row = db.execute("SELECT state,response FROM meeting_requests WHERE request_id=?", ('R-A2-next',)).fetchone()
+            if row and row['state']=='waiting_paper':
+                break
+        bundle = json.loads(row['response'])
+        self.assertEqual((bundle['document']['revises_url'], bundle['document']['revision_instruction']), (page,text))
+        self.assertEqual(bundle['reply']['metadata']['event_payload']['owner_ts'], ts)
+        self.assertEqual(self.meeting['stage'],'decision')
+
+    def test_acceptance_continues_existing_writer_doc_and_replies_once(self):
+        engine, analyst_url, _, _, create = self.writer_final_case()
+        initial = self.assign(WRITER, depends=[ANALYST])
+        engine.accept(initial)
+        self.drain(engine)
+        writer_url = self.slack.posts[-1]['metadata']['event_payload']['paper_url']
+        self.meeting['results'][WRITER] = dict(paper_url=writer_url, request_ts=initial['event']['ts'])
+        self.slack.identity = ROLES[WRITER]
+        ts = str(int(self.slack.messages[-1]['ts'].split('.')[0])+1) + '.111111'
+        text = '해당 자료로 채택할게 작성을 진행해줘'
+        self.slack.messages.append(dict(channel=CHANNEL,thread_ts=ROOT,ts=ts,user='U99',text=text))
+        event = self.owner_action(WRITER,'continue_draft',ts,text,folder=self.meeting['draft_folder'])
+        self.read.side_effect = lambda refs,**kw:[dict(name=u, kind='notion', url=u, text='담당 역할의 원문 검토 근거입니다.')
+                                                  for u in refs if u in (writer_url, analyst_url)]
+        receipt = dict(title='기존 검토본', url='https://docs.google.com/document/d/exampleDoc/edit', revision='newRev')
+        with patch('Agent.Common.project_draft_revision.continue_review_draft', return_value=receipt) as revise:
+            for _ in range(2):
+                self.assertTrue(engine.accept(event))
+                self.drain(engine)
+            revise.assert_called_once()
+            create.assert_not_called()
+        replies = [p for p in self.slack.posts if p.get('metadata',{}).get('event_payload',{}).get('work_action')]
+        self.assertEqual(len(replies),1)
+        self.assertEqual((replies[0]['user'],replies[0]['thread_ts']),('U3',ROOT))
+        final = replies[0]['metadata']['event_payload']
+        self.assertEqual((final['draft_revision'],final['draft_url'],final['paper_url'],final['owner_ts']),
+                         ('newRev',receipt['url'],writer_url,ts))
+
+    def test_amended_primary_source_is_content_bound_before_revising(self):
+        engine, analyst_url, _, _, _ = self.writer_final_case()
+        initial = self.assign(WRITER, depends=[ANALYST])
+        engine.accept(initial)
+        self.drain(engine)
+        writer_url = self.slack.posts[-1]['metadata']['event_payload']['paper_url']
+        self.meeting['results'][WRITER] = dict(paper_url=writer_url, request_ts=initial['event']['ts'])
+        pdf = self.root / 'Project' / 'main.pdf'
+        pdf.parent.mkdir()
+        pdf.write_bytes(b'%PDF verified test input')
+        self.refs.append(str(pdf))
+        ts = str(int(self.slack.messages[-1]['ts'].split('.')[0])+1) + '.111111'
+        text = '이 자료로 채택할게 작성을 진행해줘'
+        self.slack.messages.append(dict(channel=CHANNEL,thread_ts=ROOT,ts=ts,user='U99',text=text))
+        event = self.owner_action(WRITER,'continue_draft',ts,text,folder=self.meeting['draft_folder'])
+        key = event['event']['metadata']['event_payload']['request_id']
+        action = self.meeting['work_actions'][key]
+        action.update(primary_source_ref=str(pdf), primary_source_sha256=sha256(pdf.read_bytes()).hexdigest(),
+                      source_authority='operator_amendment')
+        with closing(sqlite3.connect(self.projects)) as db, db:
+            db.execute('UPDATE lead_meetings SET body=?', (json.dumps(self.meeting),))
+        material = dict(name='메인 PDF', kind='local', text='지정한 주자료의 실제 업무 내용입니다.', url='')
+        self.read.side_effect = lambda refs,**kw:[material if u==str(pdf) else dict(
+            name=u,kind='notion',url=u,text='확인된 역할의 판단과 과제별 근거입니다.') for u in refs]
+        with patch('Agent.Common.project_sources.ROOT',self.root), patch(
+                'Agent.Common.project_draft_revision.continue_review_draft', return_value=dict(
+                    title='검토본',url=action['document_url'],revision='changed')) as revise:
+            engine.accept(event)
+            self.drain(engine)
+        self.assertEqual(revise.call_args.kwargs['sources'][0], dict(material,primary=True))
+        self.assertEqual(revise.call_args.kwargs['instruction'],text)
+        self.assertEqual(self.read.call_args.args[0], [str(pdf)])
 
     def test_verified_draft_does_not_replace_missing_owner_folder_approval(self):
         writer, _, loc, read_form, create = self.writer_final_case(include_folder=False)

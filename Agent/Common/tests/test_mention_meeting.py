@@ -73,25 +73,40 @@ class MemoryNotion:
     def __init__(self):
         self.pages = {}
         self.sections = {}
+        self.nested = {}
         self.parents = {}
         self.lose_create = False
         self.lose_append = False
         self.lose_paper = False
 
     def children(self, parent):
+        if parent in self.nested:
+            return self.nested[parent]
         child_pages = [{"id": key, "type": "child_page", "child_page": {"title": title}}
                        for key, (title, _) in self.pages.items() if self.parents.get(key, self.parent) == parent]
         if parent == self.parent:
             return child_pages
+        if self.parents.get(parent, self.parent) != self.parent:
+            return [*self.sections[parent], *child_pages]
         main = {"id": parent, "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": self.pages[parent][1]}]}}
         return [main, *self.sections[parent], *child_pages]
 
-    @staticmethod
-    def readable(block, key):
+    def page_text(self, parent):
+        def block_text(block):
+            content = block[block["type"]]
+            spans = [*content.get("rich_text", []), *(span for cell in content.get("cells", []) for span in cell)]
+            return " ".join([*(span["plain_text"] for span in spans),
+                             *(block_text(child) for child in self.nested.get(block["id"], []))])
+        return "\n".join(map(block_text, self.children(parent)))
+
+    def readable(self, block, key):
         block = json.loads(json.dumps(block))
         block["id"] = key
-        for span in block["paragraph"]["rich_text"]:
+        data = block[block["type"]]
+        for span in [*data.get("rich_text", []), *(item for cell in data.get("cells", []) for item in cell)]:
             span["plain_text"] = span["text"]["content"]
+        if children := data.pop("children", []):
+            self.nested[key] = [self.readable(child, f"{key}-{i}") for i, child in enumerate(children)]
         return block
 
     def request(self, method, path, data=None):
@@ -111,9 +126,11 @@ class MemoryNotion:
         key = f"{len(self.pages) + 1:032x}"
         self.parents[key] = data["parent"]["page_id"]
         title = data["properties"]["title"]["title"][0]["text"]["content"]
-        blocks = [self.readable(block, f"{1000 + i:032x}") for i, block in enumerate(data["children"])]
-        self.pages[key] = (title, stored_text(blocks[0]))
-        self.sections[key] = blocks[1:]
+        standalone = self.parents[key] != self.parent
+        lead = int(key, 16) * 1000 if standalone else 1000
+        blocks = [self.readable(block, f"{lead + i:032x}") for i, block in enumerate(data["children"])]
+        self.pages[key] = (title, "" if standalone else stored_text(blocks[0]))
+        self.sections[key] = blocks if standalone else blocks[1:]
         if self.lose_create or (self.lose_paper and self.parents[key] != self.parent):
             self.lose_create = self.lose_paper = False
             raise Uncertain("응답 유실")
@@ -202,7 +219,7 @@ class MeetingTest(unittest.TestCase):
         self.assertTrue(self.documents.publish("T1", notion, lambda _: True))
         page = next(iter(notion.pages))
         paper, = [key for key in notion.pages if notion.parents[key] == page]
-        self.assertIn("나중에 찾습니다", stored_text(notion.sections[paper][0]))
+        self.assertIn("나중에 찾습니다", notion.page_text(paper))
         self.pump(engine)
         engine.accept(event)
         self.pump(self.engine())
@@ -293,7 +310,7 @@ class MeetingTest(unittest.TestCase):
             child = paper["url"].rsplit("/", 1)[1]
             self.assertEqual(notion.parents[child], root)
             self.assertIn(paper["url"], notion.pages[root][1])
-            blocks = "\n".join(stored_text(b) for b in notion.children(child))
+            blocks = notion.page_text(child)
             for field in ("현장 교육", "인계 시점", paper["role"], "사전자료와 비교", "승인 기준", "실제 기한"):
                 self.assertIn(field, blocks)
         self.assertEqual(queue.receipt(old)["url"], old_url)

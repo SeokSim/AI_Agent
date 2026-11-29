@@ -52,6 +52,18 @@ class MeetingMaterialTest(unittest.TestCase):
         self.assertIn(f"<{page}|인계 운영 기준> — 수신자가 버전을 대조", body)
         self.assertNotIn("slack.com", body)
 
+    def test_verified_drive_source_uses_its_title_as_link_label(self):
+        docs = "https://docs.google.com/document/d/template/edit"
+        sources = [dict(self.sources[1], kind="drive", url=docs, name="검토 양식")]
+
+        def generate(*args):
+            return {"topic": "인계", "heading": "양식 확인", "summary": "양식을 확인했습니다.",
+                    "body": "원문을 검토했습니다.", "gaps": [],
+                    "evidence": [{"source": 0, "quote": "수신자가 자료 버전을", "basis": "인계 조건"}]}
+
+        body = write_paper("Application_Writer", "material", sources, "양식 검토", generate)["body"]
+        self.assertIn(f"<{docs}|검토 양식> — 인계 조건", body)
+
     def test_source_title_and_body_are_from_the_same_verified_fetch(self):
         page = {"id": "doc", "metadata": {"type": "page"}, "title": "인계 운영 기준",
                 "text": "<content>\n검토 본문\n</content>\n</page>"}
