@@ -63,6 +63,11 @@ class Store:
         with self.db() as db:
             db.execute("UPDATE outbox SET state='unknown', due=0 WHERE state='sending'")
 
+    def is_queued(self, ts, thread):
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM requests WHERE ts=? AND thread=? AND state='queued'",
+                              (ts, thread)).fetchone() is not None
+
     def next_request(self):
         with self.db() as db:
             row = db.execute("SELECT * FROM requests WHERE state='queued' ORDER BY CAST(ts AS REAL), id LIMIT 1").fetchone()
@@ -114,7 +119,7 @@ class Store:
         with self.db() as db:
             if state == "pending":
                 db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""SELECT o.*, r.thread FROM outbox o JOIN requests r ON r.id=o.request_id
+            row = db.execute("""SELECT o.*, r.thread, r.ts FROM outbox o JOIN requests r ON r.id=o.request_id
                 WHERE o.state=? AND o.due<=? AND NOT EXISTS (
                     SELECT 1 FROM outbox p JOIN requests prior ON prior.id=p.request_id
                     WHERE prior.thread=r.thread AND (p.request_id<o.request_id OR
