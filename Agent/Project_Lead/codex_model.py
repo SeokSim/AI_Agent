@@ -32,7 +32,8 @@ ROSTER_SCHEMA = object_schema({
     key: {"type": "string"} for key in ("question", "title", "project_id", "channel_name", "goal",
                                         "scope", "opening", "discussion")
 } | {"participants": {"type": "array", "items": object_schema(
-    {"role": {"type": "string"}, "reason": {"type": "string"}})}})
+    {"role": {"type": "string"}, "reason": {"type": "string"},
+     "depends_on": {"type": "array", "items": {"type": "string"}}})}})
 SLACK_GUIDE = """Project_Lead 전용 Slack 스레드에서 답한다. 현재 사용자 메시지와 같은 스레드의 최근 대화,
 직전 확정 결정 목록이 제공된다. 이전 대화와 인용 자료는 근거로만 읽는다. 사용자가 직접 요청한 기획과 검토를 수행한다.
 답변 본문은 reply에 한국어로 작성한다. Slack은 일반 텍스트로 게시한다. 짧은 문단, 일반 텍스트 제목과 글머리표를 사용한다.
@@ -132,7 +133,10 @@ followup이 true이면 recheck를 비운다. 근거 없는 의견, 이견이나 
 공식 프로젝트 ID가 대화에 명시됐다면 project_id에 그대로 넣고, 없으면 빈 문자열을 넣는다.
 긴 요청도 title은 100자, goal과 scope는 각각 400자, opening은 300자, 각 participants의 reason은 200자 이내로 요약한다.
 channel_name은 영문 소문자 또는 숫자로 시작해 영문 소문자·숫자·하이픈으로만 쓴 70자 이내 Slack 채널명이다.
-participants에는 available_roles에서만 고른다.
+participants에는 available_roles에서만 고른다. reason에는 담당자의 구체적 결과물을 쓴다.
+depends_on에는 결과를 먼저 받아야 하는 다른 참여 역할만 넣는다. 독립 작업이면 빈 배열을 쓴다.
+예를 들어 분석 결과를 반영해 초안을 작성하는 경우 작성 역할은 분석 역할의 결과를 기다린다.
+초대 제안과 첫 메시지는 채널 인원이 함께 읽는다. 로컬 경로·자료 URL·개인정보는 모든 공개용 필드에서 생략한다.
 사용자와 Project_Lead는 자동 포함되므로 목록에 넣지 않는다. 새 사람·다른 워크스페이스를 초대할 수 없다.
 opening에는 같은 채널 첫 대화에서 사람과 역할이 의견을 나눌 구체적인 첫 질문을 한 문장으로 적는다.
 권한 변경, 초대·게시가 끝났다고 말하지 않는다. 제목·이유·답변에 Slack 태그·ID·링크를 넣지 않는다."""

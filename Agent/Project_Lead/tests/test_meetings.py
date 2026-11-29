@@ -306,11 +306,13 @@ class TestMeetings(unittest.TestCase):
         self.run_pending()
         self.assertEqual(self.slack.members["CNEW1"], {"UOWNER", "ULEAD", "UCOACH"})
         self.assertEqual(self.flow.conversation_context(root)["joined_roles"], ["Project_Coach"])
-        kickoff = [p for p in self.slack.posts if p["channel"] == "CNEW1"]
+        kickoff = [p for p in self.slack.posts if p["channel"] == "CNEW1" and p["thread_ts"] is None]
         self.assertEqual(len(kickoff), 1)
         self.assertIsNone(kickoff[0]["thread_ts"])
         self.assertIn("결과물", kickoff[0]["text"])
-        self.assertIn("첫 질문을 맡길 역할을 @멘션", kickoff[0]["text"].splitlines()[-1])
+        self.assertIn("담당자에게 전달", kickoff[0]["text"].splitlines()[-1])
+        self.assertEqual(["Project_Coach"], [p["metadata"]["event_payload"]["role"]
+                         for p in self.posts(ROLE_REQUEST, kickoff[0]["ts"])])
         self.assertTrue(any("첫 회의 스레드에서 논의" in post["text"].splitlines()[-1]
                             for post in self.slack.posts if post["channel"] == "CHUB"))
         self.assertEqual(self.slack.created, 1)
@@ -331,7 +333,7 @@ class TestMeetings(unittest.TestCase):
         self.run_pending()
         self.assertEqual(self.slack.invites.count("UPOS"), 1)
         self.assertEqual(self.flow.state.project_for("CNEW1")["phase"], "ready")
-        self.assertEqual(sum(p["channel"] == "CNEW1" for p in self.slack.posts), 1)
+        self.assertEqual(sum(p["channel"] == "CNEW1" and p["thread_ts"] is None for p in self.slack.posts), 1)
 
     def test_unchanged_roster_reuses_channel_and_new_thread_without_another_approval(self):
         self.model.propose_roster = self.roster_model
@@ -342,7 +344,7 @@ class TestMeetings(unittest.TestCase):
         invites = self.slack.invites[:]
         self.dispatch("CHUB", "다음 주 회의를 열어보자", root)
         self.run_pending()
-        meetings = [p for p in self.slack.posts if p["channel"] == "CNEW1"]
+        meetings = [p for p in self.slack.posts if p["channel"] == "CNEW1" and p["thread_ts"] is None]
         self.assertEqual(len(meetings), 2)
         self.assertTrue(all(post["thread_ts"] is None for post in meetings))
         self.assertEqual(self.slack.invites, invites)
@@ -361,7 +363,7 @@ class TestMeetings(unittest.TestCase):
             self.dispatch("CHUB", "응", root)
             self.run_pending()
         self.assertEqual(self.flow.state.project_for("CNEW2")["project"], "DEMO-TWO")
-        self.assertEqual(sum(p["channel"] == "CNEW1" for p in self.slack.posts), 1)
+        self.assertEqual(sum(p["channel"] == "CNEW1" and p["thread_ts"] is None for p in self.slack.posts), 1)
         other = self.dispatch("CHUB", "전시 설치 회의를 시작하자")["event"]["ts"]
         self.run_pending()
         self.assertIn("기존 채널을 지정", self.slack.posts[-1]["text"])
@@ -369,7 +371,7 @@ class TestMeetings(unittest.TestCase):
         self.run_pending()
         self.dispatch("CHUB", "응", other)
         self.run_pending()
-        self.assertEqual(sum(p["channel"] == "CNEW2" for p in self.slack.posts), 2)
+        self.assertEqual(sum(p["channel"] == "CNEW2" and p["thread_ts"] is None for p in self.slack.posts), 2)
         self.assertEqual(self.slack.created, 2)
 
     def test_invite_directory_cannot_reassign_a_configured_role_identity(self):
