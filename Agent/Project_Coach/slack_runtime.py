@@ -90,6 +90,8 @@ def progress(checkpoint, paused):
 
 
 class Service:
+    receipts = None
+
     def __init__(self, store, client, token, scope, coach):
         self.store, self.client, self.token = store, client, token
         self.scope, self.coach = scope, coach
@@ -100,7 +102,16 @@ class Service:
         event["text"] = html.unescape(event["text"])
         control = re.sub(r"[\s?.!]+", "", event["text"])
         event["kind"] = CONTROLS.get(control, "coach") if not event["files"] else "coach"
-        if self.store.accept(event):
+        accepted = self.store.accept(event)
+        if self.receipts and (accepted or self.store.is_queued(event["ts"], event["thread"])):
+            action = {
+                "pause": "이 스레드의 코칭을 보류하고 현재 단계를 알려드리겠습니다.",
+                "resume": "보류 중인 코칭을 재개하고 다음 단계를 확인하겠습니다.",
+                "status": "이 스레드에 저장된 코칭 단계와 다음 행동을 확인하겠습니다.",
+                "coach": "이 스레드의 진행 상태와 요청 자료를 확인해 다음 코칭 단계를 정리하겠습니다.",
+            }[event["kind"]]
+            self.receipts.enqueue(payload, action)
+        if accepted:
             LOG.info("Slack 요청 접수 (%s / %s / %s)", event["thread"], event["ts"], event["kind"])
             return True
         return False
@@ -167,26 +178,34 @@ class Service:
             slack_ts = response.get("ts")
             state = "sent" if slack_ts else "unknown"
         self.store.posted(key, state, slack_ts)
+        if state == "sent" and self.receipts:
+            self.receipts.finish(self.scope["channel_id"], post["request_ts"])
         LOG.info("Slack 답글 (%s / %s / %s / %s)", key, post["thread"], state, slack_ts or "-")
         return True
 
 
 def connect(service, app_token, runtime, *, listening, role="Project_Coach", meeting_receiver=None, executable=None):
     from Agent.Common.mention_meeting import MentionMeeting
+    from Agent.Common.slack_receipts import SlackReceipts
     from Agent.Common.workspace_tools import WorkspaceTools
     from slack_sdk.socket_mode.response import SocketModeResponse
 
     if listening:
         service.store.bind(service.scope)
+    receipts = SlackReceipts(runtime, service.client, service.scope) if listening else None
+    service.receipts = receipts
     releases = None
     if listening and role == "Project_Lead":
         from Agent.Project_Lead.release_queue import ReleaseQueue
 
-        releases = ReleaseQueue(runtime / "releases.sqlite3")
+        releases = ReleaseQueue(runtime / "releases.sqlite3", receipts=receipts)
+        if service.meetings:
+            receipts.register_guard("lead_meeting", service.meetings.receipt_scope)
     read_handler = service.receive_conversation if listening and role == "Project_Lead" else None
-    workspace = (WorkspaceTools(role, runtime, service.client, service.scope, read_handler=read_handler)
+    workspace = (WorkspaceTools(role, runtime, service.client, service.scope, read_handler=read_handler, receipts=receipts)
                  if listening else None)
-    mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable) if listening else None
+    mentions = (MentionMeeting(role, runtime, service.client, service.scope, executable=executable, receipts=receipts)
+                if listening else None)
     socket, hello, valid = socket_client(service.client, app_token, service.scope)
     wake = threading.Event()
 
@@ -207,6 +226,8 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
 
     socket.socket_mode_request_listeners.append(receive)
     try:
+        if receipts:
+            receipts.start()
         socket.connect()
         if not hello.wait(15) or not valid.is_set():
             raise ValueError("Socket Mode의 App ID를 확인하지 못했습니다. 해당 역할의 전용 앱 수준 토큰을 확인하세요.")
@@ -228,6 +249,9 @@ def connect(service, app_token, runtime, *, listening, role="Project_Coach", mee
                 wake.clear()
     finally:
         socket.close()
+        if receipts:
+            receipts.close()
+            service.receipts = None
         if listening:
             LOG.info("Socket Mode 종료")
 

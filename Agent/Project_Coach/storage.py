@@ -61,6 +61,11 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO threads(root) VALUES (?)", (event["thread"],))
         return bool(inserted)
 
+    def is_queued(self, ts, thread):
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM requests WHERE ts=? AND thread=? AND state='queued'",
+                              (ts, thread)).fetchone() is not None
+
     def next_request(self):
         with self.db() as db:
             row = db.execute("""SELECT r.*, t.paused, t.control_ts, t.checkpoint FROM requests r

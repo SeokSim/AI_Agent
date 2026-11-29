@@ -103,6 +103,22 @@ class CoachSlackTest(unittest.TestCase):
         self.store = Store(self.runtime / "slack.sqlite3")
         return Service(self.store, self.client, "xoxb-test", SCOPE, self.coach)
 
+    def test_coaching_controls_confirm_distinct_actions_even_while_waiting(self):
+        from Agent.Common.slack_receipts import SlackReceipts
+
+        receipts = self.service.receipts = SlackReceipts(self.runtime, self.client, SCOPE)
+        for seq, request in enumerate(("기획해 줘", "보류", "재개", "진행상황"), 1):
+            payload = event(seq, request, ROOT)
+            self.assertTrue(self.service.receive(payload))
+            self.assertFalse(self.service.receive(payload))
+        while receipts.post_next():
+            pass
+        messages = [call.kwargs for call in self.client.chat_postMessage.call_args_list]
+        self.assertEqual([m["thread_ts"] for m in messages], [ROOT] * 4)
+        for msg, action in zip(messages, ("코칭 단계를 정리", "보류하고", "재개하고", "다음 행동을 확인"), strict=True):
+            self.assertIn(action, msg["text"])
+        self.coach.ask.assert_not_called()
+
     def test_configured_bot_user_must_match_auth(self):
         self.client.auth_test.return_value = {"team_id": "TC1", "user_id": "UB1", "bot_id": "BC1"}
         self.client.bots_info.return_value = {"bot": {"app_id": "AC1", "user_id": "UB1"}}
@@ -232,8 +248,9 @@ class CoachSlackTest(unittest.TestCase):
             receiver.return_value.process_next.side_effect = replied
             connect(self.service, "xapp-test", self.runtime, listening=True, role="Policy_Manager",
                     executable="configured-codex")
-        receiver.assert_called_once_with("Policy_Manager", self.runtime, self.client, SCOPE,
-                                         executable="configured-codex")
+        self.assertEqual(receiver.call_args.args, ("Policy_Manager", self.runtime, self.client, SCOPE))
+        self.assertEqual(receiver.call_args.kwargs["executable"], "configured-codex")
+        self.assertIsNotNone(receiver.call_args.kwargs["receipts"])
         receiver.return_value.accept.assert_called_once_with(payload)
         receiver.return_value.process_next.assert_called_once()
         ordinary.assert_not_called()
