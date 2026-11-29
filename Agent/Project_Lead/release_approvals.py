@@ -73,24 +73,51 @@ def _receipt(db, scope, key, version, sha):
     return state, change
 
 
+def _button_approved(db, scope, state, change, token):
+    channel, thread, user = state["channel"], state["thread"], scope.slack["user_id"]
+    history = state["history_scope"]
+    prompt_key = digest([scope.version, channel, thread, f"approval:{change.id}:{token}"])[:24]
+    click_id = "Button" + digest([scope.version, history, channel, thread, prompt_key, user])
+    row = db.execute("""
+        SELECT i.payload, s.snapshot FROM inbox AS i JOIN state AS s ON s.kind='reply' AND s.id=?
+        WHERE i.id=? AND i.scope=? AND i.done=1
+        """, (prompt_key, click_id, scope.version)).fetchone()
+    if not row:
+        return False
+    click, prompt = (json.loads(raw) for raw in row)
+    expected = {"change_id": change.id, "version": change.version, "token": token}
+    sent = prompt.get("sent")
+    if (prompt.get("scope") != scope.version or prompt.get("thread") != thread or prompt.get("channel") != channel
+            or prompt.get("approval_button") != expected or not fits(TS, sent)):
+        return False
+    button = {**expected, "action_id": "records.approve_change.v1", "team_id": scope.slack["team_id"],
+              "app_id": scope.slack["app_id"], "prompt_key": prompt_key, "prompt_ts": sent}
+    return (click.get("approval_button") == button and click.get("channel") == channel
+            and click.get("user") == user and click.get("thread_ts") == thread and click.get("history_scope") == history
+            and not any(key in click for key in ("text", "bot_id", "app_id", "sender_app", "bot_profile"))
+            and fits(TS, click.get("ts")) and state["notice_ts"] < sent < click["ts"])
+
+
 def _approved(db, scope, state, change, parent):
     token = digest([change.version, "refs/heads/" + BRANCH, parent])[:24]
     if state.get("approval") != token:
         raise ReleaseError("보호 변경의 승인 버전과 검토 커밋의 부모가 일치하지 않습니다.")
     replies = db.execute("""
-        SELECT payload FROM inbox WHERE done=1 AND scope=?
+        SELECT payload FROM inbox WHERE done=1 AND scope=? AND id NOT LIKE 'Button%'
         AND json_extract(payload, '$.thread_ts')=? AND json_extract(payload, '$.channel')=?
         AND json_extract(payload, '$.user')=?
         """, (scope.version, state["thread"], state["channel"], scope.slack["user_id"]))
     for (raw,) in replies:
         reply = json.loads(raw)
-        if (reply.get("history_scope") == state["history_scope"] and fits(TS, reply.get("ts"))
+        if ("approval_button" not in reply and reply.get("history_scope") == state["history_scope"]
+                and fits(TS, reply.get("ts"))
                 and reply["ts"] > state["notice_ts"] and not any(reply.get(field) for field in
                                                                 ("bot_id", "app_id", "sender_app", "bot_profile"))
                 and isinstance(reply.get("text"), str)
                 and reply["text"].split() == ["승인", change.id, token]):
             return
-    raise ApprovalPending("보호 변경의 원래 스레드에서 지정 사용자가 보낸 승인 처리 결과를 기다립니다.")
+    if not _button_approved(db, scope, state, change, token):
+        raise ApprovalPending("보호 변경의 원래 스레드에서 지정 사용자의 승인 처리가 끝나기를 기다립니다.")
 
 
 def _check_commit(db, scope, repo, sha, parent):

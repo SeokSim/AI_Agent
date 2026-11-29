@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from Agent.Common.slack_settings import read_settings
-from Agent.Project_Lead.release_approvals import ApprovalPending, check_recorded
+from Agent.Project_Lead.release_approvals import ApprovalPending, _approved, check_recorded
 from Agent.Project_Lead.release_git import BRANCH, ReleaseError, ReleaseGit
 from Agent.Project_Lead.tests.test_release_git import git, identity
 from Agent.Records_Coordinator.contracts import CHANGE, Change, Scope, digest
@@ -183,6 +183,70 @@ class ApprovalTest(unittest.TestCase):
         self.save_state({k: v for k, v in state.items() if k != "approval"})
         with self.assertRaisesRegex(ReleaseError, "보호 변경"):
             self.gate()
+
+    def button_receipt(self, state):
+        self.db.execute("DELETE FROM inbox WHERE id=?", ("reply" + state["event"],))
+        channel, thread, token = state["channel"], state["thread"], state["approval"]
+        key = state["notice"]["id"]
+        prompt_key = digest([state["scope"], channel, thread, f"approval:{key}:{token}"])[:24]
+        prompt_ts = thread[:-1] + "2"
+        info = {"change_id": key, "version": state["version"], "token": token}
+        prompt = dict(scope=state["scope"], channel=channel, thread=thread, sent=prompt_ts, approval_button=info)
+        click_id = "Button" + digest([state["scope"], state["history_scope"], channel, thread, prompt_key, "UOWNER"])
+        click = dict(approval_button={**info, "action_id": "records.approve_change.v1", "team_id": "TTEST",
+                                     "app_id": "ARECORD", "prompt_key": prompt_key, "prompt_ts": prompt_ts},
+                     user="UOWNER", channel=channel, thread_ts=thread, ts=thread[:-1] + "3",
+                     history_scope=state["history_scope"])
+        self.db.execute("INSERT INTO state VALUES('reply',?,?)", (prompt_key, json.dumps(prompt)))
+        self.save_event(click_id, click)
+        return prompt_key, prompt, click_id, click
+
+    def test_button_and_comment_receipts_can_authorize_same_review_branch(self):
+        self.button_receipt(self.items[1])
+        before = self.db.total_changes
+        self.assertIsNone(self.gate())
+        self.assertIsNone(self.gate())
+        self.assertEqual(before, self.db.total_changes)
+
+    def test_button_must_bind_sent_prompt_owner_and_current_change(self):
+        state = self.items[1]
+        parent = self.items[0]["sha"]
+        change = Change.parse(state["notice"], self.scope.change_history.senders[state["bot"]])
+        prompt_key, prompt, click_id, click = self.button_receipt(state)
+        def verify():
+            _approved(self.db, self.scope, state, change, parent)
+        verify()
+        for patch in ({"team_id": "TOTHER"}, {"app_id": "AOTHER"}, {"action_id": "other"}, {"version": "0" * 64},
+                      {"change_id": "other"}, {"token": digest(["different test revision"])[:24]},
+                      {"prompt_ts": state["notice_ts"]},
+                      {"prompt_key": "0" * 24}):
+            with self.subTest(action=patch):
+                self.save_event(click_id, {**click, "approval_button": {**click["approval_button"], **patch}})
+                with self.assertRaises(ApprovalPending):
+                    verify()
+        for patch in ({"ts": prompt["sent"]}, {"user": "UOTHER"}, {"channel": "COTHER"}, {"thread_ts": "other"},
+                      {"history_scope": "old"}, {"text": self.approval(state)["text"]}, {"bot_id": "BOTHER"}):
+            with self.subTest(envelope=patch):
+                self.save_event(click_id, {**click, **patch})
+                with self.assertRaises(ApprovalPending):
+                    verify()
+        self.save_event(click_id, self.approval(state))
+        with self.assertRaises(ApprovalPending):
+            verify()
+        self.save_event(click_id, click, done=0)
+        with self.assertRaises(ApprovalPending):
+            verify()
+        self.save_event(click_id, click)
+        for patch in ({"scope": "old"}, {"thread": "other"}, {"channel": "COTHER"}, {"sent": None},
+                      {"sent": state["notice_ts"]}, {"approval_button": {}}):
+            with self.subTest(prompt=patch):
+                self.db.execute("UPDATE state SET snapshot=? WHERE kind='reply' AND id=?",
+                                (json.dumps({**prompt, **patch}), prompt_key))
+                with self.assertRaises(ApprovalPending):
+                    verify()
+        self.db.execute("DELETE FROM state WHERE kind='reply' AND id=?", (prompt_key,))
+        with self.assertRaises(ApprovalPending):
+            verify()
 
     def test_existing_receipts_keep_original_authorization_after_publisher_paths_expand(self):
         config = self.root / "Agent/Records_Coordinator/settings.toml"
