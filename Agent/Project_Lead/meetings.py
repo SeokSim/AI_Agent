@@ -13,11 +13,13 @@ from html import escape
 from Agent.Common.display_numbers import DisplayNumbers
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Position_Analyst.codex_model import AnalysisError
+from Agent.Position_Analyst.slack_runtime import STATUS
 from Agent.Project_Coach.storage import encode
 
 from .meeting_protocol import (
     BOT_EVENTS, CHANNEL, KEY, QUESTION, RECORD_REPLY, RECORD_REQUEST, ROLE_REPLY, ROLE_REQUEST,
-    TS, MEETING_START, ROSTER_REQUEST, MeetingInput, agenda_spec, fields, is_text, metadata, notion_url, options_for, permalink,
+    TS, MEETING_START, PROJECT_START, ROSTER_REQUEST, ROSTER_STATUS, ROSTER_APPROVAL_HELP,
+    MeetingInput, agenda_spec, fields, is_text, metadata, notion_url, options_for, permalink,
     pre_read_spec, project_proposal, role_result, roster_action,
 )
 from .meeting_store import MeetingStore
@@ -28,6 +30,7 @@ LOG = logging.getLogger("project_lead")
 DELIVERY_NOTE = "lead_meeting_delivery_v1"
 HUB_COMMAND = re.compile(r"^프로젝트 (제안|승인|보류|재시도|채널 확인|미생성 확인)(?:\s|$)")
 ROSTER_RETRY = re.compile(r"(?:남은|실패한|대기\s*중인)\s*초대(?:를)?\s*(?:다시|재시도)\s*(?:해\s*(?:줘|주세요)|하자)[.!]?")
+ROSTER_PLAN_LIMITS = {"title": 100, "goal": 400, "scope": 400, "opening": 300}
 
 
 class AwaitingDelivery(Exception):
@@ -100,15 +103,26 @@ class Meetings:
                     dialog = self.roster_dialog(db, thread, event["user"])
                 if dialog.get("state") == "approved" and dialog.get("project") and ROSTER_RETRY.fullmatch(text):
                     text = "프로젝트 재시도 " + dialog["project"]
+                elif (dialog and ROSTER_STATUS.fullmatch(text)
+                      or dialog.get("state") == "pending" and ROSTER_APPROVAL_HELP.fullmatch(text)
+                      or dialog.get("state") == "approved" and re.search(r"명단|초대|제발\s+좀\s+시작하자", text)
+                      and roster_action(text) == "approve"):
+                    row["roster_status"] = True
+                elif re.sub(r"[^가-힣a-zA-Z0-9]", "", text) in STATUS:
+                    return False
                 elif (dialog.get("state") not in {"pending", "clarifying"} and not MEETING_START.search(text)
-                      and not ROSTER_REQUEST.search(text)):
+                      and not PROJECT_START.search(text) and not ROSTER_REQUEST.search(text)):
                     return False
                 else:
                     row["roster"] = True
             row["text"] = text
             if self.state.accept(row, event_id, event["user"]) and receipts:
-                action = ("이 안건의 참여 역할과 초대 범위를 검토하겠습니다." if row.get("roster") else
-                          "프로젝트의 승인 상태를 확인하고 요청하신 채널 작업의 진행 여부를 안내하겠습니다.")
+                if row.get("roster_status"):
+                    action = "이 스레드의 명단 게시와 실제 초대 상태를 확인하겠습니다."
+                elif row.get("roster"):
+                    action = "이 안건의 참여 역할과 초대 범위를 검토하겠습니다."
+                else:
+                    action = "프로젝트의 승인 상태를 확인하고 요청하신 채널 작업의 진행 여부를 안내하겠습니다."
                 receipts.enqueue(payload, action)
             return True
         link = self.state.project_for(channel)
@@ -213,6 +227,46 @@ class Meetings:
         return json.loads(row[0]) if row else {}
 
     @staticmethod
+    def latest_roster(db, thread, user):
+        row = db.execute("SELECT body FROM lead_project_proposals WHERE hub_thread=? AND user_id=? "
+                         "ORDER BY rowid DESC LIMIT 1", (thread, user)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def roster_status(self, db, event):
+        dialog = self.roster_dialog(db, event["thread_ts"], event["user"])
+        stage = dialog.get("state")
+        if stage == "pending":
+            sent = db.execute("SELECT state,slack_ts FROM lead_outbox WHERE delivery=? AND channel=? AND thread=?",
+                              (dialog["delivery"], event["channel"], event["thread_ts"])).fetchone()
+            if sent and sent["state"] == "sent" and sent["slack_ts"]:
+                url = permalink(event["channel"], sent["slack_ts"]) + f"?thread_ts={event['thread_ts']}&cid={event['channel']}"
+                return (title_link("게시된 참여 제안", url) + "의 명단 확인을 기다리고 있습니다. 초대는 시작 전입니다.\n"
+                        "이 명단이 맞으면 이 스레드에 ‘그 명단으로 시작해줘’라고 답해 주세요. 그때 채널 연결과 초대를 시작합니다.")
+            if not sent or sent["state"] == "rejected":
+                return ("명단 게시를 확인할 수 없어 초대를 시작하지 못했습니다.\n"
+                        "Slack 게시 문제를 해결한 뒤 ‘명단 다시 준비해줘’라고 답하면 새 명단을 제안합니다.")
+            if sent["state"] == "unknown":
+                return ("Slack의 응답이 없어 명단 게시 결과를 확인 중입니다. 초대는 시작 전입니다.\n"
+                        "추가 답변은 필요 없습니다. 게시 여부를 확인한 뒤 이 스레드에서 ‘초대 상태’를 조회할 수 있습니다.")
+            return ("명단 제안을 준비했고 Slack 게시는 아직 확인되지 않았습니다. 초대는 시작 전입니다.\n"
+                    "지금은 답변할 필요가 없습니다. 명단이 게시된 뒤 확인해 주세요.")
+        if stage == "clarifying":
+            if question := dialog.get("clarification"):
+                return f"초대 제안을 작성하려면 이 질문에 대한 답변이 필요합니다.\n{question}"
+            return "아직 참여 명단이 준비되지 않았습니다.\n‘명단 다시 준비해줘’라고 답하면 기존 요청으로 다시 작성합니다."
+        if stage == "approved":
+            project = db.execute("SELECT phase,channel FROM lead_projects WHERE project=? AND team=?",
+                                 (dialog["project"], self.scope["team_id"])).fetchone()
+            if project and project["phase"] == "ready":
+                return f"이 명단의 초대가 완료됐습니다. {permalink_channel(project['channel'])}에서 회의를 이어가세요."
+            if project and project["phase"] == "partial":
+                return "일부 역할의 초대가 남았습니다. 원인을 해결한 뒤 ‘남은 초대 다시 해줘’라고 답해 주세요."
+            if project and project["phase"] in {"approved", "creating", "lookup", "inviting"}:
+                return "이 명단은 이미 접수했습니다. 추가 답변은 필요 없습니다. 채널과 초대 결과를 이 스레드에 남기겠습니다."
+            return "이 명단의 착수 승인은 기록됐습니다. 이 스레드의 채널 연결 안내에서 확인이 필요한 항목을 살펴봐 주세요."
+        return "현재 초대할 명단이 없습니다. 새 명단을 제안받으려면 이 스레드에 ‘회의를 시작하자’라고 말씀해 주세요."
+
+    @staticmethod
     def save_dialog(db, event, **data):
         db.execute("INSERT OR REPLACE INTO lead_roster_dialogs VALUES(?,?,?)",
                    (event["thread_ts"], event["user"], encode(data)))
@@ -231,16 +285,30 @@ class Meetings:
                 "joined_roles": list(body.get("verified", {})), "waiting": body.get("waiting", {}),
                 "project_channel": permalink_channel(row["channel"]) if row["channel"] else None}
 
+    def roster_plan_error(self, plan):
+        for key, limit in ROSTER_PLAN_LIMITS.items():
+            if not is_text(plan.get(key), limit):
+                return f"{key}에는 1~{limit}자의 내용을 넣어 주세요."
+        if not matches(r"[a-z0-9][a-z0-9-]{0,69}", plan.get("channel_name")):
+            return "channel_name에는 소문자 영문이나 숫자로 시작하는 70자 이내의 영문 소문자·숫자·하이픈을 넣어 주세요."
+        if not isinstance(plan.get("participants"), list):
+            return "participants에는 참여 역할 목록을 넣어 주세요."
+        for member in plan["participants"]:
+            if (not isinstance(member, dict) or not isinstance(member.get("role"), str)
+                    or member["role"] not in self.channels.roles or not is_text(member.get("reason"), 200)):
+                return "participants에는 등록된 role과 역할별 1~200자의 reason을 넣어 주세요."
+        return None
+
     def plan_roster(self, event):
         thread = event["thread_ts"]
         with self.state.db() as db:
             dialog = self.roster_dialog(db, thread, event["user"])
-            action = roster_action(event["text"])
-            if (dialog.get("state") == "pending" and action in {"approve", "hold"}
+            previous = self.latest_roster(db, thread, event["user"])
+            action = roster_action(event["text"], project_title=previous.get("title"))
+            if (dialog.get("state") == "approved" and action == "approve" and PROJECT_START.search(event["text"])
+                    or dialog.get("state") == "pending" and action in {"approve", "hold", "different_project"}
                     or dialog.get("state") == "clarifying" and action == "hold"):
                 return
-            previous = db.execute("""SELECT body FROM lead_project_proposals
-                WHERE hub_thread=? AND user_id=? ORDER BY rowid DESC LIMIT 1""", (thread, event["user"])).fetchone()
             history = [dict(r) for r in db.execute("""SELECT substr(text,1,3500) AS request,
                 substr(reply,1,2000) AS reply FROM requests WHERE thread=? AND ts<? ORDER BY ts DESC LIMIT 6""",
                                                     (thread, event["ts"]))]
@@ -249,34 +317,47 @@ class Meetings:
                    "last_clarification": dialog.get("clarification"),
                    "earlier_request": dialog.get("request"),
                    "confirmed": json.loads(checkpoint[0]) if checkpoint else {},
-                   "previous": json.loads(previous[0]) if previous else None,
+                   "previous": previous or None,
                    "available_roles": sorted(self.channels.roles)}
         try:
             result = self.model.propose_roster(context)
             if not isinstance(result, dict):
                 raise AnalysisError("참여 명단을 받지 못했습니다.")
+            if not result.get("question") and (error := self.roster_plan_error(result)):
+                result = self.model.propose_roster({**context, "validation_error": error})
+                if not isinstance(result, dict):
+                    raise AnalysisError("참여 명단을 받지 못했습니다.")
         except AnalysisError:
-            result = {"question": "참여 명단 초안을 준비하지 못했습니다. 같은 스레드에서 다시 말씀해 주세요."}
+            result = {}
         event["roster_plan"] = result
-        event["source_context"] = "\n".join([event["text"], *(item["request"] or "" for item in history)])
+        event["source_context"] = "\n".join([event["text"], dialog.get("request", ""), *(item["request"] or "" for item in history)])
 
     def roster_hub(self, db, event):
         thread, owner = event["thread_ts"], event["user"]
         db.execute("INSERT OR IGNORE INTO threads(root) VALUES(?)", (thread,))
         dialog = self.roster_dialog(db, thread, owner)
-        action = roster_action(event["text"])
+        prior = self.latest_roster(db, thread, owner)
+        action = roster_action(event["text"], project_title=prior.get("title"))
+        if dialog.get("state") == "approved" and action == "approve" and PROJECT_START.search(event["text"]):
+            self.notice(db, event, self.roster_status(db, event))
+            return
         if dialog.get("state") in {"pending", "clarifying"} and action == "hold":
             if proposal_id := dialog.get("token"):
                 db.execute("UPDATE lead_project_proposals SET body=json_set(body,'$.held',json('true')) "
                            "WHERE approval=?", (proposal_id,))
             self.save_dialog(db, event, state="held")
-            self.notice(db, event, "이번 명단의 초대를 보류했습니다.")
+            self.notice(db, event, "이번 명단의 초대를 보류했습니다.\n재개하려면 이 스레드에 ‘회의를 시작하자’라고 말씀해 주세요. 새 명단을 제안하겠습니다.")
+            return
+        if dialog.get("state") == "pending" and action == "different_project":
+            self.notice(db, event, f"이 스레드에서 제안한 프로젝트는 ‘{prior['title']}’입니다.\n"
+                        "이 프로젝트가 맞으면 ‘그 명단으로 시작해줘’라고 답해 주세요. 다른 프로젝트라면 새 메시지로 시작해 주세요.")
             return
         if dialog.get("state") == "pending" and action == "approve":
             delivered = db.execute("SELECT state,slack_ts FROM lead_outbox WHERE delivery=?",
                                    (dialog["delivery"],)).fetchone()
             if not delivered or delivered["state"] != "sent" or not delivered["slack_ts"] or delivered["slack_ts"] >= event["ts"]:
-                self.notice(db, event, "참여 명단을 게시한 뒤 그 명단을 확인해 주세요.")
+                self.notice(db, event, "명단 게시를 아직 확인하지 못했습니다.\n"
+                            "이 스레드에 참여 제안이 보이면 ‘그 명단으로 시작해줘’라고 답해 주세요. 그때 초대를 시작합니다.")
                 return
             self.hub(db, {**event, "text": f"프로젝트 승인 {dialog['project']} {dialog['token']}"})
             self.save_dialog(db, event, state="approved", project=dialog["project"])
@@ -289,23 +370,16 @@ class Meetings:
         if question := plan.get("question"):
             message = escape(str(question)[:350], quote=False)
             self.save_dialog(db, event, state="clarifying", request=event["text"], clarification=message)
-            self.notice(db, event, message)
+            self.notice(db, event, message + "\n위 질문에 답해 주시면 같은 스레드에 초대 명단을 제안하겠습니다.")
             return
-        required = {"title": 100, "goal": 400, "scope": 400, "opening": 300}
-        participants = plan.get("participants")
-        if (any(not is_text(plan.get(key), limit) for key, limit in required.items())
-                or not matches(r"[a-z0-9][a-z0-9-]{0,69}", plan.get("channel_name"))
-                or not isinstance(participants, list)
-                or any(not isinstance(p, dict) or not isinstance(p.get("role"), str) or p["role"] not in self.channels.roles
-                       or not is_text(p.get("reason"), 200) for p in participants)):
-            self.save_dialog(db, event, state="clarifying", request=event["text"])
-            self.notice(db, event, "프로젝트 이름과 첫 회의 목적을 한 문장으로 알려 주세요. 참여 역할을 다시 제안하겠습니다.")
+        if self.roster_plan_error(plan):
+            request = (dialog.get("request") if event["text"] == "명단 다시 준비해줘" else None) or event["text"]
+            self.save_dialog(db, event, state="clarifying", request=request)
+            self.notice(db, event, "초대 명단을 게시할 수 있는 형태로 준비하지 못했습니다. 초대는 시작 전입니다.\n"
+                        "‘명단 다시 준비해줘’라고 답하면 이미 받은 요청으로 명단을 다시 작성합니다.")
             return
-        reasons = {p["role"]: escape(p["reason"], quote=False) for p in participants}
-        title, goal, bounds, opening = [escape(plan[k].strip(), quote=False) for k in required]
-        previous = db.execute("SELECT body FROM lead_project_proposals WHERE hub_thread=? AND user_id=? "
-                              "ORDER BY rowid DESC LIMIT 1", (thread, owner)).fetchone()
-        prior = json.loads(previous[0]) if previous else {}
+        reasons = {p["role"]: escape(p["reason"], quote=False) for p in plan["participants"]}
+        title, goal, bounds, opening = [escape(plan[k].strip(), quote=False) for k in ROSTER_PLAN_LIMITS]
         official = plan.get("project_id")
         source = event["source_context"]
         confirmed_id = matches(KEY, official) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(official)}(?![A-Za-z0-9_-])", source)
@@ -358,12 +432,12 @@ class Meetings:
             self.notice(db, event, f"{title}의 기존 참여 명단으로 {permalink_channel(channel)}에서 회의를 시작합니다.")
             return
         self.save_dialog(db, event, state="pending", project=project, token=proposal_id, delivery="event-" + event["receipt"])
-        lines = [f"{title} 회의 참여 제안", f"목표 · {goal}", f"범위 · {bounds}", f"비공개 채널 · #{name}",
+        lines = [f"[승인 대기건] {title} 회의 참여 제안", f"목표 · {goal}", f"범위 · {bounds}", f"비공개 채널 · #{name}",
                  "참여 · 요청자와 Project_Lead" + (", " + ", ".join(existing_roles) if existing_roles else "")]
         if note := plan.get("discussion"):
             lines.append(escape(str(note)[:400], quote=False))
         lines.extend(f"• {role} — {reason}" for role, reason in reasons.items() if role not in existing_roles)
-        lines.append("이 명단으로 초대하고 첫 회의를 시작할까요? 바꾸고 싶은 역할도 말씀해 주세요.")
+        lines.append("이 스레드에 ‘그 명단으로 시작해줘’라고 답하면 위 역할을 한 번에 초대합니다. 명단을 바꾸려면 변경할 역할을 말씀해 주세요.")
         self.notice(db, event, "\n".join(lines))
 
     def process(self):
@@ -388,7 +462,9 @@ class Meetings:
             if event:
                 event["receipt"] = record["event_id"]
                 try:
-                    if event.get("roster"):
+                    if event.get("roster_status"):
+                        self.notice(db, event, self.roster_status(db, event))
+                    elif event.get("roster"):
                         self.roster_hub(db, event)
                     elif event["channel"] == self.scope["channel_id"]:
                         self.hub(db, event)
@@ -492,7 +568,8 @@ class Meetings:
             data["display_id"] = self.numbers.assign("PJ", project, datetime.fromtimestamp(float(event["ts"]), timezone.utc))
             db.execute("INSERT INTO lead_projects(project,team,name,phase,body) VALUES(?,?,?,'approved',?)",
                        (project, self.scope["team_id"], data["name"], encode(data)))
-            self.notice(db, event, f"{data.get('title') or data['name']} ({data['display_id']}) 착수와 초대 범위를 기록했습니다. 비공개 채널을 확인합니다.")
+            self.notice(db, event, f"{data.get('title') or data['name']} ({data['display_id']}) 착수와 초대 범위를 기록했습니다.\n"
+                        "추가 답변은 필요 없습니다. 비공개 채널과 실제 참여자를 확인한 뒤 이 스레드에 결과를 남기겠습니다.")
             return
         resume = re.fullmatch(rf"프로젝트 (재시도|채널 확인|미생성 확인)\s+({KEY})(?:\s+({CHANNEL}))?", text)
         if not resume:
