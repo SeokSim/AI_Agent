@@ -43,6 +43,11 @@ class GitError(RuntimeError):
     pass
 
 
+class GitTargetChanged(Review):
+    def __init__(self):
+        super().__init__("검토 브랜치의 대상 파일이나 승인 기준 이력이 바뀌어 기존 승인을 종료했습니다. 담당 역할이 새 기준과 반영 내용을 확인해 재통지하고 다시 승인받아 주세요.")
+
+
 WORKSPACE_URL = re.compile(r"""(?i)\b(?:https?://[^\s<>{}\[\]()"'\x60]+|(?:slackMessage|collection|notion)://[^\s<>{}\[\]()"'\x60]+)""")
 
 
@@ -84,6 +89,7 @@ class Plan:
     existing: str | None
     approval: str | None
     impacts: tuple
+    legacy_approval: str | None = None
 
 
 class GitRecords:
@@ -267,20 +273,38 @@ class GitRecords:
             self.run(work, "fetch", "--no-tags", str(self.shared), change.source)
             blobs = self.verify_source(work, change)
             existing = self.remote_history(work, change, head, blobs)
+            path_versions = {}
             if not existing:
+                for path, desired in blobs.items():
+                    before = self.tree(work, change.base, path)
+                    try:
+                        current = self.tree(work, head, path)
+                    except Review:
+                        raise GitTargetChanged() from None
+                    if current != before:
+                        raise GitTargetChanged()
+                    path_versions[path] = (current, desired[:2] if desired is not None else None)
                 self.verify_shared(work, change, blobs)
-                for path in change.paths:
-                    if self.tree(work, head, path) != self.tree(work, change.base, path):
-                        raise Review("검토 브랜치의 같은 파일이 기준 이후 바뀌었습니다. 담당 역할이 다시 확인해 주세요.")
             sensitive = any(requires_review(path, kind) for path, kind in change.paths.items())
             if not sensitive:
                 delta = self.run(work, "diff", "--no-ext-diff", "--no-textconv", "--unified=0",
                                  change.base, change.source, read=True).decode("utf-8", "replace")
                 sensitive = PERMISSION_TEXT.search(delta) is not None
-            approval = digest([change.version, self.ref, head])[:24] if not existing and sensitive else None
+            approval = legacy_approval = None
+            if not existing and sensitive:
+                approval = digest([change.version, self.ref, path_versions])[:24]
+                # An outstanding approval from the previous format is still valid at its exact tip.
+                legacy_approval = digest([change.version, self.ref, head])[:24]
             stats = self.run(work, "diff-tree", "--no-commit-id", "-r", "--numstat", "--no-renames", "-z",
                              change.base, change.source, read=True).decode().split("\0")
-            yield work, Plan(head, bool(branch_head), existing, approval, tuple(filter(None, stats))), blobs
+            yield work, Plan(head, bool(branch_head), existing, approval, tuple(filter(None, stats)), legacy_approval), blobs
+
+    def verify_legacy_approval(self, work, parent, head, paths):
+        if not fits(SHA, parent) or self.run(work, "merge-base", "--is-ancestor", parent, head, allow=(1, 128)):
+            raise GitTargetChanged()
+        if parent != head and self.run(work, "rev-list", "--full-history", f"{parent}..{head}",
+                                       "--", *paths, read=True).strip():
+            raise GitTargetChanged()
 
     def publish(self, work, plan, change, blobs, message):
         if plan.existing:

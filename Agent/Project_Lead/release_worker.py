@@ -9,7 +9,7 @@ from Agent.Position_Analyst.slack_runtime import single_instance
 from Agent.Records_Coordinator.git_records import GitError
 from Agent.Records_Coordinator.contracts import Review
 from .release_git import ReleaseError, ReleaseGit, ReleaseUnavailable
-from .release_queue import ReleaseQueue
+from .release_queue import ReleaseQueue, recovery_action
 from . import release_windows
 from .release_approvals import ApprovalPending, check_recorded
 from .release_tests import TestFailed, TestPending, test_final_commit
@@ -44,6 +44,7 @@ def apply_request(queue, event_id, repo, windows, root):
                 f"• *자료 :* <https://github.com/SeokSim/AI_Agent/pull/{number}|PR #{number}>")
 
     step = "PR 조회"
+    category = "pr"
     try:
         info = repo.inspect(number)
         if not progress.get("pinned_at_receipt") or not progress.get("head") or not progress.get("base"):
@@ -66,23 +67,26 @@ def apply_request(queue, event_id, repo, windows, root):
 
         if not info["merged"]:
             step = "병합 전 확인"
+            category = "preflight"
             if info["base"] != progress["base"]:
                 raise ReleaseError("접수 후 main이 변경됐습니다. 최신 기준으로 요청해 주세요.")
             if info.get("mergeable_state") not in ("clean", "has_hooks"):
                 raise TestPending("GitHub의 필수 검토와 병합 가능 상태를 기다립니다.")
             tree = repo.tested_tree(progress["head"], progress["base"])
-            step = "변경 기록·최종 커밋 시험 확인"
+            step, category = "변경 기록 확인", "records"
             check_recorded(root, repo, progress["base"], progress["head"])
+            step, category = "최종 커밋 시험 확인", "tests"
             receipt = test_final_commit(root, repo, progress["head"])
             if receipt["head"] != progress["head"]:
                 raise ReleaseError("시험 결과와 PR 최종 커밋이 다릅니다.")
             save(test=receipt, tree=tree)
         elif not progress.get("merge_intent") or not progress.get("test") or not progress.get("tree"):
+            step, category = "병합 전 증빙 확인", "evidence"
             raise ReleaseError("병합 전 이 작업이 확인한 시험·승인 기록을 찾을 수 없습니다.")
         if "windows" not in progress:
-            step = "운영 설정·프로세스 확인"
+            step, category = "운영 설정·프로세스 확인", "windows"
             save(windows=windows.capture(root))
-        step = "원격 병합 확인"
+        step, category = "원격 병합 확인", "preflight"
         if not info["merged"]:
             # Windows inspection can take time. Recheck the remote and the latest
             # Actions attempt immediately before submitting the SHA-bound merge.
@@ -90,27 +94,31 @@ def apply_request(queue, event_id, repo, windows, root):
             if (latest["merged"] or latest["head"] != progress["head"] or latest["base"] != progress["base"]
                     or latest.get("mergeable_state") not in ("clean", "has_hooks")):
                 raise ReleaseError("시험 후 PR 또는 main의 병합 상태가 바뀌었습니다.")
+            step, category = "병합 직전 변경 기록 재확인", "records"
             check_recorded(root, repo, progress["base"], progress["head"])
+            step, category = "병합 직전 최종 시험 재확인", "tests"
             if test_final_commit(root, repo, progress["head"]) != progress["test"]:
                 raise TestPending("시험 실행이 교체되었습니다. 최신 시험 결과를 다시 확인합니다.")
             save(merge_intent=True)
+        step, category = "원격 병합 확인", "preflight"
         sha = info["merge_sha"] if info["merged"] else repo.merge(number, progress["head"])
         if progress.get("merge_sha", sha) != sha:
             raise ReleaseError("이미 기록한 병합 커밋과 원격 결과가 다릅니다.")
         save(merge_sha=sha)
-        step = "로컬 main 반영"
+        step, category = "병합 결과 대조", "evidence"
         repo.verify_merge_tree(sha, progress["base"], progress["head"], progress["tree"])
+        step, category = "로컬 main 반영", "preflight"
         if repo.sync(sha, progress["head"]) != sha:
             raise ReleaseError("원격 main과 로컬 main이 일치하지 않습니다.")
         save(local=sha)
         if not progress.get("verified"):
-            step = "Windows 재시작·Slack 연결 확인"
+            step, category = "Windows 재시작·Slack 연결 확인", "windows"
             workers = windows.restart_verify(root, progress["windows"], lambda state: save(windows=state))
             if (len(workers) != 8 or len({row["role"] for row in workers}) != 8
                     or any(row["workers"] != 1 or row["connected"] is not True for row in workers)):
                 raise ReleaseError("8개 역할의 단일 실행과 재연결 결과를 확인해 주세요.")
             save(workers=workers)
-        step = "완료 직전 원격·로컬 재확인"
+        step, category = "완료 직전 원격·로컬 재확인", "preflight"
         if repo.verify(sha, progress["head"]) != sha:
             raise ReleaseError("봇 재시작 후 원격 main과 로컬 main이 일치하지 않습니다.")
         save(verified=True)
@@ -132,13 +140,22 @@ def apply_request(queue, event_id, repo, windows, root):
                     return
             if isinstance(error, (ApprovalPending, TestPending)) and queue.defer(event_id, pending=True):
                 return
-            if isinstance(error, ReleaseUnavailable) and queue.defer(event_id):
-                return
-        followup = ("검토 브랜치와 GitHub 시험 상태는 리드가 계속 확인합니다." if automatic else
-                    "원인을 해소한 뒤 같은 PR의 운영 반영을 요청하면 저장된 단계를 대조합니다.")
+            if isinstance(error, ReleaseUnavailable):
+                notice = (f"*[운영 반영 재시도] PR #{number}*\n• *단계 :* {step}\n• *사유 :* {reason}\n"
+                          "• *다음 행동 :* 리드가 저장된 진행 상태에서 연결을 다시 확인합니다. "
+                          "재시도 간격은 2분·5분·15분이며, 계속 실패하면 복구 방법을 알려드립니다. 지금은 사용자 요청이 필요하지 않습니다.")
+                if queue.defer(event_id, notice=notice):
+                    return
+        if isinstance(error, ReleaseUnavailable):
+            category = "connection"
+        if category == "evidence":
+            followup = "기록이 일치할 때까지 Windows 반영을 보류합니다."
+        else:
+            followup = "이 요청의 자동 재시도는 종료되었습니다. " if automatic else ""
+            followup += f"원인을 해소한 뒤 이 스레드에 `PR #{number} 운영 반영해줘`를 보내면 저장된 단계부터 대조합니다."
         queue.finish(event_id, f"*[운영 반영 보류] PR #{number}*\n• *단계 :* {step}\n"
                      f"• *사유 :* {reason}\n• *확인된 단계 :* {', '.join(completed) or '접수'}\n"
-                     + followup)
+                     f"• *담당과 다음 행동 :* {recovery_action(category, number)}\n• *재개 조건 :* {followup}")
 
 
 def main():

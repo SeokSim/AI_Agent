@@ -73,24 +73,85 @@ def _receipt(db, scope, key, version, sha):
     return state, change
 
 
-def _approved(db, scope, state, change, parent):
-    token = digest([change.version, "refs/heads/" + BRANCH, parent])[:24]
-    if state.get("approval") != token:
+def _button_approved(db, scope, state, change, token):
+    channel, thread, user = state["channel"], state["thread"], scope.slack["user_id"]
+    history = state["history_scope"]
+    prompt_key = digest([scope.version, channel, thread, f"approval:{change.id}:{token}"])[:24]
+    click_id = "Button" + digest([scope.version, history, channel, thread, prompt_key, user])
+    row = db.execute("""
+        SELECT i.payload, s.snapshot, a.snapshot
+        FROM inbox AS i JOIN state AS s ON s.kind='reply' AND s.id=?
+        JOIN state AS a ON a.kind='approval_click' AND a.id=i.id || ':' || json_extract(i.payload,'$.ts')
+        WHERE i.id=? AND i.scope=? AND i.done=1
+        """, (prompt_key, click_id, scope.version)).fetchone()
+    if not row:
+        return False
+    click, prompt, audit = (json.loads(raw) for raw in row)
+    expected = {"change_id": change.id, "version": change.version, "token": token}
+    sent = prompt.get("sent")
+    fingerprint = prompt.get("prompt_fingerprint")
+    if (prompt.get("scope") != scope.version or prompt.get("thread") != thread or prompt.get("channel") != channel
+            or prompt.get("approval_button") != expected or not fits(TS, sent)
+            or not fits(r"[0-9a-f]{64}", fingerprint)):
+        return False
+    button = {**expected, "action_id": "records.approve_change.v1", "team_id": scope.slack["team_id"],
+              "app_id": scope.slack["app_id"], "prompt_key": prompt_key, "prompt_ts": sent,
+              "prompt_fingerprint": fingerprint}
+    return (audit == {"event": click_id, "ts": click.get("ts"), "status": "accepted"}
+            and click.get("approval_button") == button and click.get("channel") == channel
+            and click.get("user") == user and click.get("thread_ts") == thread and click.get("history_scope") == history
+            and not any(key in click for key in ("text", "bot_id", "app_id", "sender_app", "bot_profile"))
+            and fits(TS, click.get("ts")) and state["notice_ts"] < sent < click["ts"])
+
+
+def _human_approval_code(repo, parent, sha, state, change):
+    """Rebuild the effective change from Git and return the code the person actually approved."""
+    branch = "refs/heads/" + BRANCH
+    human = state.get("approval")
+    if state.get("git_target_changed") or not fits(r"[0-9a-f]{24}", human):
+        raise ReleaseError("보호 변경의 유효한 승인 기록이 없습니다.")
+    migration_parent = state.get("git_approval_legacy_parent")
+    if "git_approval" not in state and migration_parent is None:
+        if human == digest([change.version, branch, parent])[:24]:
+            return human
         raise ReleaseError("보호 변경의 승인 버전과 검토 커밋의 부모가 일치하지 않습니다.")
+
+    transitions = {path: tuple(item if item[0] != "000000" else None for item in pair)
+                   for path, pair in repo._changed(parent, sha).items()}
+    content_code = digest([change.version, branch, transitions])[:24]
+    if state.get("git_approval") != content_code or transitions.keys() != change.paths.keys():
+        raise ReleaseError("보호 변경의 파일 내용·모드가 실제 승인된 전후 버전과 다릅니다.")
+    if migration_parent is None and human == content_code:
+        return human
+
+    # A prior-format reply binds one original review tip. Trace that actual tip forward only
+    # when every approved path stayed untouched, even if later commits restored its bytes.
+    if (not fits(r"[0-9a-f]{40}", migration_parent)
+            or human != digest([change.version, branch, migration_parent])[:24]
+            or not repo._ancestor(change.base, migration_parent) or not repo._ancestor(migration_parent, parent)
+            or repo._run("rev-list", "--full-history", "-1", f"{migration_parent}..{parent}", "--", *change.paths)):
+        raise ReleaseError("이전 보호 승인 시점부터 검토 커밋의 부모까지 같은 변경인지 검증할 수 없습니다.")
+    return human
+
+
+def _approved(db, scope, state, change, repo, parent, sha):
+    token = _human_approval_code(repo, parent, sha, state, change)
     replies = db.execute("""
-        SELECT payload FROM inbox WHERE done=1 AND scope=?
+        SELECT payload FROM inbox WHERE done=1 AND scope=? AND id NOT LIKE 'Button%'
         AND json_extract(payload, '$.thread_ts')=? AND json_extract(payload, '$.channel')=?
         AND json_extract(payload, '$.user')=?
         """, (scope.version, state["thread"], state["channel"], scope.slack["user_id"]))
     for (raw,) in replies:
         reply = json.loads(raw)
-        if (reply.get("history_scope") == state["history_scope"] and fits(TS, reply.get("ts"))
+        if ("approval_button" not in reply and reply.get("history_scope") == state["history_scope"]
+                and fits(TS, reply.get("ts"))
                 and reply["ts"] > state["notice_ts"] and not any(reply.get(field) for field in
                                                                 ("bot_id", "app_id", "sender_app", "bot_profile"))
                 and isinstance(reply.get("text"), str)
                 and reply["text"].split() == ["승인", change.id, token]):
             return
-    raise ApprovalPending("보호 변경의 원래 스레드에서 지정 사용자가 보낸 승인 처리 결과를 기다립니다.")
+    if not _button_approved(db, scope, state, change, token):
+        raise ApprovalPending("보호 변경의 원래 스레드에서 지정 사용자의 승인 처리가 끝나기를 기다립니다.")
 
 
 def _check_commit(db, scope, repo, sha, parent):
@@ -107,8 +168,8 @@ def _check_commit(db, scope, repo, sha, parent):
     if not protected:
         delta = repo._run("diff", "--no-ext-diff", "--no-textconv", "--unified=0", parent, sha, "--")
         protected = PERMISSION_TEXT.search(delta.decode("utf-8", "replace")) is not None
-    if protected or state.get("approval"):
-        _approved(db, scope, state, change, parent)
+    if protected or state.get("approval") or state.get("git_approval") or state.get("git_target_changed"):
+        _approved(db, scope, state, change, repo, parent, sha)
 
 
 def check_recorded(root, repo, base, head):

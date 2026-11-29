@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from Agent.Project_Lead.release_worker import apply_request
-from Agent.Project_Lead.release_git import ReleaseError
+from Agent.Project_Lead.release_git import ReleaseError, ReleaseUnavailable
 from Agent.Project_Lead.release_tests import TestFailed
 from Agent.Project_Lead.release_windows import ROLES, ReleaseWindowsError
 
@@ -63,7 +63,12 @@ class ReleaseWorkerTest(unittest.TestCase):
         self.git.merge.assert_not_called()
         self.queue.get.return_value["progress"] = self.pin.copy()
         self.windows.restart_verify.return_value[-1]["connected"] = False
-        self.assertIn("운영 반영 보류", self.execute())
+        self.queue.get.return_value["progress"]["automatic"] = True
+        failure = self.execute()
+        self.assertIn("운영 반영 보류", failure)
+        self.assertIn("새 Slack 연결 로그", failure)
+        self.assertIn("자동 재시도는 종료", failure)
+        self.assertIn("PR #5 운영 반영해줘", failure)
         self.assertFalse(self.queue.get.return_value["progress"].get("verified"))
 
     def test_fresh_request_can_use_updated_base_before_merge(self):
@@ -105,7 +110,10 @@ class ReleaseWorkerTest(unittest.TestCase):
     def test_already_merged_elsewhere_cannot_start_automatic_deployment(self):
         self.queue.get.return_value["progress"]["automatic"] = True
         self.git.inspect.return_value.update(merged=True, merge_sha=self.merged)
-        self.assertIn("병합 전", self.execute())
+        result = self.execute()
+        self.assertIn("병합 전", result)
+        self.assertIn("증빙을 복구", result)
+        self.assertNotIn("PR #5 운영 반영해줘", result)
         self.git.sync.assert_not_called()
 
     def test_rerun_after_failed_attempt_uses_same_auto_request(self):
@@ -121,3 +129,18 @@ class ReleaseWorkerTest(unittest.TestCase):
         self.git.merge.assert_not_called()
         self.green.side_effect = None
         self.assertIn("운영 반영 완료", self.execute())
+
+    def test_transient_failure_explains_retry_then_gives_help_on_exhaustion(self):
+        self.queue.get.return_value["progress"]["automatic"] = True
+        self.git.inspect.side_effect = ReleaseUnavailable("연결 지연")
+        self.queue.defer.return_value = True
+        apply_request(self.queue, "EvExample", self.git, self.windows, "work")
+        notice = self.queue.defer.call_args.kwargs["notice"]
+        self.assertIn("2분·5분·15분", notice)
+        self.assertIn("연결 지연", notice)
+        self.queue.finish.assert_not_called()
+        self.queue.defer.return_value = False
+        failure = self.execute()
+        self.assertIn("운영 계정의 GitHub 연결", failure)
+        self.assertIn("PR #5 운영 반영해줘", failure)
+        self.git.merge.assert_not_called()

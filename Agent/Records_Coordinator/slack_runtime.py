@@ -1,5 +1,6 @@
 """Route Slack events to independent, durable change and meeting records."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import logging
 import re
@@ -11,9 +12,10 @@ from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Common.slack_receipts import SlackReceipts
 from Agent.Common.workspace_tools import WorkspaceTools
 
+from .approval_buttons import ACTION_ID, button_block, button_event_id, button_receipt_key, interaction, prompt_fingerprint
 from .change_history import history_row, read_private, save_notion_row
 from .contracts import CHANGE, COMMIT_URL, QUESTION, SHA, TS, Change, RestrictedChange, Review, Uncertain, digest, fits, line, requires_review
-from .git_records import safe_text
+from .git_records import GitError, GitTargetChanged, safe_text
 from .history_body import change_body
 from .lead_records import LeadRecords, REQUEST, slack_app
 from .meetings import Meetings, metadata, permalink
@@ -34,6 +36,15 @@ def git_confirmed(state):
 def recorded(state):
     return bool(state.get("completed") and (git_confirmed(state) or state.get("restricted"))
                 and (not state.get("history_notion_source") or state.get("notion_verified")))
+
+
+def approval_message(text, prompt_key, *, single_line_fallback=False):
+    content = slack_reply(text)
+    if single_line_fallback:
+        # Match Slack's top-level text while preserving line breaks in the visible blocks.
+        content["text"] = re.sub(r"\r\n|[\r\n]", " ", content["text"])
+    content["blocks"].append(button_block(prompt_key))
+    return content
 
 
 class Slack:
@@ -135,15 +146,17 @@ class Slack:
                 return None
             raise
 
-    def post(self, thread, text, key, *, channel=None, wire=None):
+    def post(self, thread, text, key, *, channel=None, wire=None, approval_button=None, single_line_fallback=False):
         from slack_sdk.errors import SlackApiError, SlackRequestError
         from urllib.error import URLError
 
+        content = slack_reply(text) if not approval_button else approval_message(
+            text, key, single_line_fallback=single_line_fallback)
         try:
             return self.client.chat_postMessage(channel=channel or self.channel, thread_ts=thread,
                                                 unfurl_links=False, unfurl_media=False,
                                                 metadata=wire or {"event_type": RECEIPT, "event_payload": {"id": key}},
-                                                **slack_reply(text))
+                                                **content)
         except SlackApiError as error:
             if error.response.status_code >= 500 or error.response.get("error") in {"internal_error", "fatal_error"}:
                 raise Uncertain("Slack 답글 전송 결과를 다시 확인해야 합니다.") from None
@@ -264,12 +277,80 @@ class Worker:
             return DECISION_RECEIPT
         return None
 
-    def notify(self, thread, purpose, text, *, channel=None, mark_ts=None):
-        channel = channel or self.slack.channel
+    def intake_button(self, payload):
+        history, cfg = self.scope.change_history, self.scope.slack
+        if not self.scope.approved or not history or history.name != "code-history":
+            return "", None
+        source = interaction(payload, cfg, history.channel, self.slack.bot)
+        if not source:
+            return "", None
+        prompt_key, thread, stamp, clicked = source
+        reply = self.store.get("reply", prompt_key) or {}
+        button = reply.get("approval_button")
+        expired = "이 버튼은 현재 승인 요청과 일치하지 않습니다. 최신 승인 안내를 확인해 주세요."
+        if (not button or reply.get("scope") != self.scope.version or reply.get("thread") != thread
+                or reply.get("channel", self.slack.channel) != history.channel):
+            return expired, thread
+        key = button["change_id"]
+        state = self.store.get("change", key) or {}
+        if (state.get("version") != button["version"] or state.get("history_scope") != history.version
+                or state.get("scope") != self.scope.version or state.get("channel") != history.channel
+                or state.get("thread") != thread or not fits(TS, state.get("notice_ts"))
+                or state["notice_ts"] >= stamp):
+            return expired, thread
+        if state.get("git_target_changed"):
+            return str(GitTargetChanged()), thread
+        if state.get("approval") != button["token"]:
+            return expired, thread
+        comment = f"같은 스레드에 ‘승인 {key} {button['token']}’을 댓글로 보내 주세요."
+        if not reply.get("sent") and reply.get("attempted"):
+            return "Slack에서 승인 안내의 발송 결과를 확인 중입니다. " + comment, thread
+        if reply.get("sent") != stamp:
+            return expired, thread
+        message = payload["message"]
+        if (message.get("edited") or not reply.get("prompt_fingerprint")
+                or prompt_fingerprint(message) != reply["prompt_fingerprint"]):
+            return "승인 안내가 처음 보낸 내용과 달라 버튼을 사용할 수 없습니다. " + comment, thread
+        evidence = {**button, "prompt_key": prompt_key, "prompt_ts": stamp, "team_id": cfg["team_id"],
+                    "app_id": cfg["app_id"], "action_id": ACTION_ID, "prompt_fingerprint": reply["prompt_fingerprint"]}
+        event = {"approval_button": evidence, "thread_ts": thread, "channel": history.channel,
+                 "history_scope": history.version, "user": cfg["user_id"], "ts": clicked}
+        event_id = button_event_id(self.scope.version, history.version, history.channel, thread, prompt_key, cfg["user_id"])
+        receipt_key = button_receipt_key(event_id)
+        if (self.store.get("reply", receipt_key) or {}).get("cancelled"):
+            return "처음 접수한 버튼의 승인 증빙을 확인할 수 없습니다. " + comment, thread
+        targets = ["Sheets"] if state.get("restricted") else ["Git", "Sheets"]
+        if state.get("history_notion_source"):
+            targets.append("Notion")
+        note = f"승인을 접수했습니다. {'·'.join(targets)} 기록을 진행하겠습니다."
+        receipt = {"scope": self.scope.version, "channel": history.channel, "thread": thread,
+                   "text": "[승인 접수] " + note, "approval_event": event_id, "approval_click_ts": clicked}
+        retry_failed = (state.get("status") in {"Git 기록 대기", "시트 기록 대기", "Notion 기록 대기"}
+                        and state.get("error") not in {None, "Review"}
+                        and not (state.get("body_pending") or state.get("notion_creating")))
+        try:
+            outcome = self.store.receive_button(event_id, self.scope.version, event, recorded(state),
+                                                receipt_key, receipt, retry_failed)
+        except sqlite3.Error as error:
+            LOG.warning("승인 버튼 접수 저장 보류 (%s)", type(error).__name__)
+            return "승인을 잠시 저장하지 못했습니다. 이 버튼을 다시 누르거나 같은 스레드의 승인 댓글을 보내 주세요.", thread
+        if outcome == "completed":
+            return "이미 기록을 완료했습니다.", thread
+        if outcome == "duplicate":
+            return "이미 접수한 승인입니다. 같은 변경은 한 번만 기록합니다.", thread
+        if outcome == "resumed":
+            return "접수된 승인을 확인했습니다. 마지막 저장 단계부터 이어가겠습니다.", thread
+        return note, thread
+
+    def reply_key(self, thread, purpose, channel):
         identity = [self.scope.version, thread, purpose]
         if channel != self.slack.channel:
             identity.insert(1, channel)
-        key = digest(identity)[:24]
+        return digest(identity)[:24]
+
+    def notify(self, thread, purpose, text, *, channel=None, mark_ts=None, approval_button=None):
+        channel = channel or self.slack.channel
+        key = self.reply_key(thread, purpose, channel)
         if not self.store.get("reply", key):
             reply = {"scope": self.scope.version, "thread": thread, "text": text}
             if self.reply_to_ts:
@@ -278,7 +359,23 @@ class Worker:
                 reply["channel"] = channel
             if mark_ts:
                 reply["mark_ts"] = mark_ts
+            if approval_button and self.history_for(channel):
+                reply["approval_button"] = approval_button
+                reply["single_line_fallback"] = True
+                reply["prompt_fingerprint"] = prompt_fingerprint(
+                    approval_message(text, key, single_line_fallback=True))
             self.store.put("reply", key, reply)
+
+    def confirm_approval_prompt(self, key, reply, message):
+        if (not reply.get("approval_button") or not isinstance(message, dict)
+                or message.get("ts") != reply["sent"] or message.get("thread_ts") != reply["thread"]
+                or message.get("bot_id", self.slack.bot) != self.slack.bot
+                or message.get("app_id", self.scope.slack["app_id"]) != self.scope.slack["app_id"]
+                or message.get("edited") or message.get("hidden")):
+            return
+        original = approval_message(reply["text"], key, single_line_fallback=reply.get("single_line_fallback", False))
+        if prompt_fingerprint(original, normalize_slack=True) == prompt_fingerprint(message, normalize_slack=True):
+            reply["prompt_fingerprint"] = prompt_fingerprint(message)
 
     def deliver(self):
         for key, reply in self.store.states("reply"):
@@ -286,7 +383,7 @@ class Worker:
             if self.scope.legacy_channel_retired and channel == self.slack.channel:
                 continue
             history = self.history_for(channel)
-            if (reply["scope"] != self.scope.version or reply.get("next", 0) > time.time()
+            if (reply.get("cancelled") or reply["scope"] != self.scope.version or reply.get("next", 0) > time.time()
                     or (channel != self.slack.channel and not history)):
                 continue
             if reply.get("sent"):
@@ -296,18 +393,31 @@ class Worker:
             try:
                 if history:
                     self.slack.check_change_history(history)
-                previous = [msg["ts"] for msg in self.slack.thread(reply["thread"], channel=channel)
-                            if msg.get("bot_id") == self.slack.bot and metadata(msg) == (RECEIPT, {"id": key})]
+                previous = [msg for msg in self.slack.thread(reply["thread"], channel=channel)
+                            if msg.get("bot_id") == self.slack.bot and fits(TS, msg.get("ts"))
+                            and metadata(msg) == (RECEIPT, {"id": key})]
                 if previous:
-                    reply["sent"] = previous[0]
+                    reply["sent"] = previous[0]["ts"]
+                    if len(previous) == 1:
+                        self.confirm_approval_prompt(key, reply, previous[0])
+                elif (event_id := reply.get("approval_event")) and self.store.get(
+                        "approval_click", event_id + ":" + reply["approval_click_ts"]) != {
+                            "event": event_id, "ts": reply["approval_click_ts"], "status": "accepted"}:
+                    self.store.cancel_unsent_reply(key, self.scope.version)
+                    return True
                 elif not reply.get("attempted"):
                     reply["attempted"] = True
                     self.store.put("reply", key, reply)
                     try:
-                        response = self.slack.post(reply["thread"], reply["text"], key, channel=channel)
+                        options = {}
+                        if reply.get("approval_button"):
+                            options = {"approval_button": reply["approval_button"],
+                                       "single_line_fallback": reply.get("single_line_fallback", False)}
+                        response = self.slack.post(reply["thread"], reply["text"], key, channel=channel, **options)
                         if response.get("channel") != channel or not fits(TS, response.get("ts")):
                             raise Uncertain("Slack 답글 채널과 시각을 재확인해야 합니다.")
                         reply["sent"] = response["ts"]
+                        self.confirm_approval_prompt(key, reply, response.get("message"))
                     except Uncertain:
                         raise
                     except RuntimeError:
@@ -399,7 +509,15 @@ class Worker:
         if recorded(state):
             self.complete_change(change, state)
             return
+        restricted = isinstance(change, RestrictedChange)
         try:
+            if state.get("git_target_changed"):
+                raise GitTargetChanged()
+            if approval is not None and approval == state.get("approval"):
+                field = "restricted_approval" if restricted else "git_approval"
+                if state.get(field) != approval and (restricted or not state.get("git_approval_legacy_parent")):
+                    state[field] = approval
+                    self.store.put("change", key, state)
             if history:
                 self.slack.check_change_history(history)
             source = state.get("history_notion_source")
@@ -408,7 +526,6 @@ class Worker:
             handbook = state.get("history_handbook_source")
             if handbook and (not source or handbook != getattr(history, "handbook_data_source_id", None)):
                 raise Review("처음 접수한 역할 지침 보드와 현재 설정이 다릅니다.")
-            restricted = isinstance(change, RestrictedChange)
             if restricted:
                 if not source or not state.get("restricted"):
                     raise Review("제한 자료의 승인된 저장 대상을 확인하세요.")
@@ -416,12 +533,15 @@ class Worker:
                 paths = {entry["path"]: entry["kind"] for entry in entries}
                 if any(requires_review(path, kind) for path, kind in paths.items()) and not state.get("restricted_approved"):
                     expected = digest([change.version, source])[:24]
-                    if approval != expected or state.get("approval") != expected:
+                    if state.get("restricted_approval") != expected or state.get("approval") != expected:
+                        state.pop("restricted_approval", None)
                         state.update(approval=expected, status="승인 대기")
                         self.store.put("change", key, state)
                         self.notify(state["thread"], f"approval:{key}:{expected}",
                                     f"[승인 대기건] {change.summary}\n제한 이력에 변경 {len(paths)}건을 기록합니다.\n"
-                                    f"같은 스레드에 ‘승인 {key} {expected}’을 보내 주세요.", channel=channel)
+                                    f"같은 스레드의 승인 댓글도 사용할 수 있습니다. ‘승인 {key} {expected}’",
+                                    channel=channel, approval_button={"change_id": key, "version": change.version,
+                                                                     "token": expected})
                         return
                     state["restricted_approved"] = True
                 links = list(dict.fromkeys(link for item in entries for link in item["links"]))
@@ -432,17 +552,27 @@ class Worker:
                 self.store.put("change", key, state)
             elif not git_confirmed(state):
                 with self.git.prepare(change) as (work, plan, blobs):
-                    if plan.approval and (not state.get("approval") == plan.approval or approval != plan.approval):
-                        state.update(approval=plan.approval, status="승인 대기")
-                        self.store.put("change", key, state)
-                        impacts = "\n".join(f"• {path} ({change.paths[path]}) · +{added} / -{removed}"
-                                            for stat in plan.impacts for added, removed, path in [stat.split("\t", 2)])
-                        self.notify(state["thread"], f"approval:{key}:{plan.approval}",
-                                    f"[승인 대기건] {change.summary}\n원본 {COMMIT_URL}{change.source}\n"
-                                    f"검토 브랜치 {self.scope.review_branch} · 기준 {plan.head}\n{impacts}\n"
-                                    f"이 버전을 승인하려면 같은 스레드에 ‘승인 {key} {plan.approval}’을 보내 주세요.",
-                                    channel=channel)
-                        return
+                    if plan.approval:
+                        accepted = state.get("git_approval")
+                        if not accepted or accepted not in (plan.approval, plan.legacy_approval):
+                            state.pop("git_approval", None)
+                            state.pop("git_approval_legacy_parent", None)
+                            state.update(approval=plan.approval, status="승인 대기")
+                            self.store.put("change", key, state)
+                            impacts = "\n".join(f"• {path} ({change.paths[path]}) · +{added} / -{removed}"
+                                                for stat in plan.impacts for added, removed, path in [stat.split("\t", 2)])
+                            self.notify(state["thread"], f"approval:{key}:{plan.approval}",
+                                        f"[승인 대기건] {change.summary}\n원본 {COMMIT_URL}{change.source}\n"
+                                        f"검토 브랜치 {self.scope.review_branch} · 확인 시점 {plan.head}\n{impacts}\n"
+                                        f"같은 스레드의 승인 댓글도 사용할 수 있습니다. ‘승인 {key} {plan.approval}’",
+                                        channel=channel, approval_button={"change_id": key, "version": change.version,
+                                                                         "token": plan.approval})
+                            return
+                        if accepted != plan.approval:
+                            state.update(git_approval=plan.approval, git_approval_legacy_parent=plan.head)
+                            self.store.put("change", key, state)
+                        if legacy_parent := state.get("git_approval_legacy_parent"):
+                            self.git.verify_legacy_approval(work, legacy_parent, plan.head, change.paths)
                     if not state.get("summary") or not state.get("message"):
                         draft = self.model.change(change)
                         safe_text(draft["summary"])
@@ -482,10 +612,15 @@ class Worker:
             self.store.put("change", key, state)
             self.complete_change(change, state)
         except Exception as error:
+            if isinstance(error, GitTargetChanged):
+                state["git_target_changed"] = True
+                state.pop("git_approval", None)
+                state.pop("git_approval_legacy_parent", None)
+                state.pop("approval", None)
             pushed = git_confirmed(state) or state.get("restricted")
             status = ("Notion 기록 대기" if state.get("sheet_verified") else "시트 기록 대기" if pushed
                       else "확인 필요" if isinstance(error, Review) else "Git 기록 대기")
-            text = str(error) if isinstance(error, Review) else (
+            text = str(error) if isinstance(error, (Review, GitError)) else (
                 "Notion 이력을 다시 확인합니다." if state.get("sheet_verified") else
                 "Sheets 기록을 재확인할 수 있습니다." if pushed else "Git 또는 모델 실행을 재확인할 수 있습니다.")
             state.update(status=status, error=type(error).__name__)
@@ -495,8 +630,9 @@ class Worker:
                         if state.get("notion_creating") and not state.get("notion_page") else "")
             if state.get("body_pending"):
                 recovery = "\nNotion에 마지막 본문 묶음이 추가되지 않았음을 확인했다면 이 스레드에 ‘Notion 본문 미작성 확인’을 보내 주세요."
+            retry = "" if state.get("git_target_changed") else f"\n같은 스레드에서 ‘재시도 {key}’로 이어갈 수 있습니다."
             self.notify(state["thread"], f"pending:{key}:{status}:{text}",
-                        f"{key} · {status}\n{text}\n같은 스레드에서 ‘재시도 {key}’로 이어갈 수 있습니다.{recovery}", channel=channel)
+                        f"{key} · {status}\n{text}{retry}{recovery}", channel=channel)
 
     def status_change(self, key, state, thread, event_id, channel):
         if thread != state["thread"] or channel != state.get("channel", self.slack.channel):
@@ -506,6 +642,38 @@ class Worker:
             if status == "기록 완료" and not recorded(state):
                 status = "Git 기록 대기"
             self.notify(thread, "status:" + event_id, f"{key} · {status}", channel=channel)
+
+    def accepted_button(self, key, state, channel, thread, *, queued=None):
+        """Validate the original click evidence for a queued job or an already processed retry."""
+        history, cfg = self.history_for(channel), self.scope.slack
+        token = state.get("approval")
+        if not token or not history or history.version != state.get("history_scope"):
+            return None
+        prompt_key = self.reply_key(thread, f"approval:{key}:{token}", channel)
+        event_id = button_event_id(self.scope.version, history.version, channel, thread, prompt_key, cfg["user_id"])
+        if queued is None:
+            event = self.store.finished_event(event_id, self.scope.version)
+        else:
+            actual_id, event = queued
+            if actual_id != event_id:
+                return None
+        if not event or not fits(TS, event.get("ts")):
+            return None
+        reply = self.store.get("reply", prompt_key) or {}
+        stamp = reply.get("sent")
+        button = {"change_id": key, "version": state["version"], "token": token}
+        expected = {**button, "prompt_key": prompt_key, "prompt_ts": stamp, "team_id": cfg["team_id"],
+                    "app_id": cfg["app_id"], "action_id": ACTION_ID, "prompt_fingerprint": reply.get("prompt_fingerprint")}
+        accepted = self.store.get("approval_click", event_id + ":" + event["ts"])
+        if (accepted == {"event": event_id, "ts": event["ts"], "status": "accepted"}
+                and reply.get("approval_button") == button and fits(r"[0-9a-f]{64}", reply.get("prompt_fingerprint"))
+                and reply.get("scope") == self.scope.version and reply.get("thread") == thread
+                and reply.get("channel", self.slack.channel) == channel and fits(TS, stamp)
+                and state["notice_ts"] < stamp < event["ts"]
+                and event == {"approval_button": expected, "thread_ts": thread, "channel": channel,
+                              "history_scope": history.version, "user": cfg["user_id"], "ts": event["ts"]}):
+            return token
+        return None
 
     def user_change(self, text, thread, event_id, channel):
         if text == "Notion 본문 미작성 확인" and self.history_for(channel):
@@ -551,9 +719,13 @@ class Worker:
                 or channel != state.get("channel", self.slack.channel)):
             self.status_change(key, state, thread, event_id, channel)
         else:
+            if state.get("git_target_changed"):
+                raise GitTargetChanged()
             if action == "승인" and (not approval or approval != state.get("approval")):
                 raise Review("이 스레드에 표시된 버전의 승인 코드를 확인해 주세요.")
-            self.run_change(key, state, approval if action == "승인" else None)
+            if action == "재시도":
+                approval = self.accepted_button(key, state, channel, thread)
+            self.run_change(key, state, approval)
         return True
 
     def run_meeting(self, thread, state):
@@ -691,15 +863,28 @@ class Worker:
         change_notice = bool(event.get("bot_id")) and metadata(event)[0] == CHANGE
         # Slack can deliver the same notice as a message and as a metadata event.
         reply_key = f"change-notice:{event['ts']}" if history and change_notice else job["id"]
-        self.reply_to_ts = None if event.get("bot_id") else event["ts"]
+        self.reply_to_ts = None if event.get("bot_id") or "approval_button" in event else event["ts"]
         try:
-            if change_notice:
+            if "approval_button" in event:
+                button = event["approval_button"]
+                key = button.get("change_id") if isinstance(button, dict) else None
+                state = self.store.get("change", key) or {}
+                if state.get("git_target_changed"):
+                    raise GitTargetChanged()
+                if not (state.get("scope") == self.scope.version and state.get("channel") == channel
+                        and state.get("thread") == thread
+                        and (approval := self.accepted_button(key, state, channel, thread, queued=(job["id"], event)))):
+                    raise Review("승인 버튼의 접수 정보나 버전이 달라졌습니다. 최신 안내의 승인 코드를 같은 스레드에 댓글로 보내 주세요.")
+                self.run_change(key, state, approval)
+            elif change_notice:
                 self.record(event, job["received"], thread, job["id"], channel)
             elif event.get("bot_id"):
                 self.meeting_event(event, thread, job["id"])
             elif not self.user_change(event["text"].strip(), thread, job["id"], channel) and not history:
                 self.meeting_event(event, thread, job["id"])
         except Review as error:
+            if "approval_button" in event:
+                self.store.cancel_unsent_reply(button_receipt_key(job["id"]), self.scope.version)
             self.notify(thread, "review:" + reply_key, str(error), channel=channel)
         except Uncertain as error:
             self.notify(thread, "deferred:" + reply_key, str(error), channel=channel)
@@ -722,6 +907,7 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
 
     socket = SocketModeClient(app_token=app_token, web_client=slack.client, auto_reconnect_enabled=True, concurrency=1)
     hello, valid, wake = threading.Event(), threading.Event(), threading.Event()
+    feedback = ThreadPoolExecutor(max_workers=1, thread_name_prefix="records-approval-feedback")
     serving = worker is not None or workspace_only
     retired = slack.legacy_channel_retired is True
     scope = {**slack.scope, "bot_user_id": slack.user}
@@ -751,8 +937,22 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
                 valid.clear()
             hello.set()
 
+    def show_feedback(thread, message):
+        try:
+            slack.client.chat_postEphemeral(channel=worker.scope.change_history.channel, thread_ts=thread,
+                                            user=worker.scope.slack["user_id"], text=message)
+        except Exception as error:
+            LOG.warning("승인 버튼의 개인 접수 안내 전송 보류 (%s)", type(error).__name__)
+
     def receive(connection, frame):
         try:
+            if frame.type == "interactive":
+                message, thread = worker.intake_button(frame.payload) if valid.is_set() and worker else ("", None)
+                connection.send_socket_mode_response(SocketModeResponse(envelope_id=frame.envelope_id))
+                wake.set()
+                if thread:
+                    feedback.submit(show_feedback, thread, message)
+                return
             if frame.type == "events_api":
                 if not valid.is_set() or not serving:
                     return
@@ -786,5 +986,6 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             wake.clear()
     finally:
         socket.close()
+        feedback.shutdown(wait=False)
         if receipts:
             receipts.close()

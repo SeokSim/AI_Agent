@@ -40,6 +40,8 @@ CLI가 실행되지 않아 앱 목록에서 매니페스트를 붙여넣어 앱�
 
 ## 공식 기록이 처리되는 채널
 
+현재 운영 앱의 Slack 앱 관리 화면에서 Socket Mode와 Interactivity가 켜져 있는지 확인합니다. 설정 예시의 Interactivity는 승인 버튼 클릭을 받는 데 사용합니다. Socket Mode에서는 버튼 전용 공개 Request URL 없이 수신합니다. [Slack Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/)
+
 - 옛 전용 채널을 유지하는 별도 환경(`legacy_channel_retired = false`)에서는 `[slack].channel_id`로 지정한 비공개 채널에서 수동 회의록도 처리합니다. 지정 사용자가 `회의록 <안건>`으로 먼저 연 스레드에서 등록된 Project_Lead의 `records_meeting_question_v1` 질문과 사용자 답변을 대조합니다.
 - 새 코드 변경 전용 채널을 연결할 때는 `[change_history]`에 비공개 채널 이름과 ID, `[change_history.senders.<봇 ID>]`에 기록 담당 외 각 발신 역할의 검증된 앱 ID와 허용 경로를 적습니다. 작업자는 지정 사용자·기록 봇·등록된 발신 봇의 멤버십을 대조합니다. Agent_Builder가 원본과 검증 결과를 확인한 기록 담당 변경은 Agent_Builder 봇으로 발신합니다. 기존 완료 건은 원래 스레드에서 조회할 수 있습니다. 미완료 건의 승인과 재시도는 저장된 범위와 현재 범위가 일치할 때 이어집니다. 전용 채널 설정이 없는 환경은 기존 코드 변경 경로도 사용합니다. [설정 예시](settings.example.toml)
 - 원격 Git과 Sheets 행 재조회가 끝나면 원래 통지에 ✅ 반응을 추가합니다. Slack의 `reactions:write` 권한은 Records_Coordinator 앱의 봇 토큰에 필요합니다. 반응 권한을 승인하기 전에는 같은 스레드의 `✅ 기록 완료` 답글로 완료 상태를 확인할 수 있습니다. [Slack 반응 추가](https://docs.slack.dev/reference/methods/reactions.add/)
