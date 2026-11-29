@@ -40,6 +40,29 @@ class LeadApprovals:
         return {(role, result["link"]): result for group in (row or ()) if group
                 for role, result in json.loads(group).items() if isinstance(result, dict) and result.get("link")}
 
+    def kickoff_title(self, data, root_metadata, owner_text):
+        """Bind the bot's opener and the human's exact decision to the same local meeting."""
+        with closing(sqlite3.connect(self.database, uri=True, timeout=1)) as db:
+            row = db.execute("""SELECT o.metadata, json_extract(a.body,'$.title'), json_extract(m.body,'$.decision_log')
+                FROM lead_outbox o JOIN lead_project_proposals a ON o.delivery='kickoff-' || a.approval
+                JOIN lead_meetings m ON m.channel=o.channel AND m.thread=o.slack_ts
+                WHERE o.channel=? AND o.slack_ts=? AND o.state='sent' AND o.thread=''
+                  AND json_extract(o.metadata,'$.event_type')='lead_project_conversation_v1'
+                  AND a.user_id=? AND json_extract(a.body,'$.project')=? AND json_extract(a.body,'$.conversational')=1
+                  AND COALESCE(json_extract(a.body,'$.held'),0)=0 AND m.id=? AND json_extract(m.body,'$.project_work')=1
+                  AND json_extract(m.body,'$.project')=json_extract(a.body,'$.project')
+                  AND json_extract(o.metadata,'$.event_payload.project_id')=json_extract(a.body,'$.project')""",
+                             (data["channel_id"], data["thread_ts"], self.scope.slack["user_id"],
+                              data["project_id"], data["agenda_id"])).fetchone()
+        if not row or root_metadata != json.loads(row[0]):
+            return None
+        yes = {"version": data["decision_version"], "question_id": data["question_id"],
+               "author": self.scope.slack["user_id"], "source": data["decision_url"], "text": owner_text,
+               "confirmed": data["decision_text"], "status": "confirmed"}
+        if not any(all(item.get(k) == v for k, v in yes.items()) for item in json.loads(row[2] or "[]")):
+            return None
+        return row[1]
+
     def find(self, project, recorder_bot, recorder_user):
         if not fits(IDENTIFIER, project):
             return None

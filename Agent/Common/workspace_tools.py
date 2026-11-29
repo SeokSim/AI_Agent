@@ -65,7 +65,11 @@ def managed_sheet_write_notice(request):
     return None
 
 
-def codex_args(write, *, notion_fetch_only=False):
+def codex_args(write, *, notion_fetch_only=False, drive_tool=None):
+    draft_writes = ("import_document", "batch_update_document")
+    drive_reads = ("fetch", "list_folder", "get_document", "get_file_metadata")
+    if drive_tool and (notion_fetch_only or drive_tool not in (draft_writes if write else drive_reads)):
+        raise ValueError("지정 자료 조회 도구가 올바르지 않습니다.")
     approval = "on-request" if write else "never"
     args = [
         "-a", approval, "exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral", "--json",
@@ -77,10 +81,16 @@ def codex_args(write, *, notion_fetch_only=False):
     if write:
         args += ["-c", 'approvals_reviewer="auto_review"']
     for name, (app_id, read_tools, write_tools) in APPS.items():
+        if drive_tool and name != "google-drive":
+            continue
         if notion_fetch_only and name != "notion":
             continue
         namespace = name.replace("-", "_")
-        tools = ("fetch", "notion-fetch") if notion_fetch_only else read_tools + (write_tools if write else ())
+        tools = read_tools + (write_tools if write else ())
+        if drive_tool:
+            tools = (drive_tool,)
+        elif notion_fetch_only:
+            tools = ("fetch", "notion-fetch")
         # Inline TOML keeps the connector's qualified tool names as single keys.
         tool_config = ",".join(
             f"{json.dumps(alias)}={{enabled=true}}"

@@ -2,6 +2,8 @@
 
 import json
 import logging
+import sqlite3
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 import re
@@ -38,10 +40,13 @@ def app_id(event):
 
 class MeetingReceiver:
     def __init__(self, store, client, scope, reviewer, config, *, role="Project_Coach", logger=None,
-                 documents=None, audience=room):
+                 documents=None, audience=room, project_store=None, executable=None):
         self.store, self.client, self.scope, self.reviewer = store, client, scope, reviewer
         self.role = role
         self._documents, self.audience = documents, audience
+        self.project_store = Path(project_store) if project_store is not None else None
+        self.executable = executable or getattr(reviewer, "binary", None)
+        self.next_recovery = 0.0
         self.log = logger if logger is not None else logging.getLogger("project_coach")
         # Retain the Coach table and its history when sharing the receiver.
         self.table = "coach_meeting_requests" if role == "Project_Coach" else "meeting_requests"
@@ -60,6 +65,9 @@ class MeetingReceiver:
                        thread TEXT NOT NULL, message_ts TEXT NOT NULL, body TEXT NOT NULL,
                        state TEXT NOT NULL DEFAULT 'queued', due REAL NOT NULL DEFAULT 0,
                        response TEXT, reply_ts TEXT, PRIMARY KEY(project, request_id))""")
+            if project_store is not None and "start_notice" not in {
+                    field[1] for field in db.execute(f"PRAGMA table_info({self.table})")}:
+                db.execute(f"ALTER TABLE {self.table} ADD COLUMN start_notice TEXT NOT NULL DEFAULT ''")
             db.execute(f"UPDATE {self.table} SET state='queued' WHERE state='reading'")
             db.execute(f"UPDATE {self.table} SET state='waiting_paper' WHERE state='checking_paper'")
             db.execute(f"UPDATE {self.table} SET state='unknown' WHERE state='sending'")
@@ -67,6 +75,73 @@ class MeetingReceiver:
     def trusted(self, event):
         return ((app_id(event), event.get("bot_id")) == (self.lead["app_id"], self.lead["bot_id"])
                 and event.get("user") in (None, self.lead["bot_user_id"]))
+
+    def project_assignment(self, channel, ts, data, *, reconcile=False):
+        """Resolve the owner-approved assignment from the Lead's private durable state."""
+        if not self.project_store or not self.project_store.is_file():
+            return None
+        with closing(sqlite3.connect(self.project_store.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("""SELECT p.body, m.body, o.metadata, o.state, o.slack_ts
+                FROM lead_projects p JOIN lead_meetings m ON m.channel=p.channel
+                JOIN lead_outbox o ON o.channel=m.channel AND o.thread=m.thread
+                WHERE p.team=? AND p.project=? AND p.channel=? AND p.phase='ready'
+                  AND m.id=? AND m.thread=? AND o.delivery=?""",
+                (self.scope["team_id"], data["project_id"], channel, data["agenda_id"], data["thread_ts"], data["request_id"])).fetchone()
+        if not row or not row[2]:
+            return None
+        project, meeting, message = (json.loads(item) for item in row[:3])
+        owner = self.scope["user_id"]
+        identity = project.get("verified", {}).get(self.role, {})
+        audience = self.paper_audience(channel)
+        if not audience or set(audience[1]) != set(project.get("active_users", ())):
+            return None
+        expected = {**project.get("verified", {}), "Project_Lead": self.lead}
+        if any(role not in expected or any(expected[role].get(k) != value for k, value in member.items())
+               for role, member in audience[0].items()):
+            return None
+        if (project.get("owner") != owner or owner not in project.get("active_users", ())
+                or self.role not in project.get("roles", ()) or identity.get("app_id") != self.scope["app_id"]
+                or identity.get("bot_user_id") != self.scope["bot_user_id"]
+                or meeting.get("project") != data["project_id"] or meeting.get("project_work") != 1
+                or meeting.get("requests", {}).get(self.role, {}).get("id") != data["request_id"]
+                or (not reconcile and meeting.get("stage") not in {"roles", "followup"})
+                or metadata({"metadata": message}) != (ROLE_REQUEST, data)
+                or row[3] not in {"pending", "sending", "unknown", "sent"}
+                or (row[3] == "sent" and row[4] != ts)):
+            return None
+        return meeting, row[3]
+
+    def recover_project_request(self):
+        """A restarted worker can catch an assignment posted while its socket was offline."""
+        if not self.project_store or time.monotonic() < self.next_recovery or not self.project_store.is_file():
+            return False
+        self.next_recovery = time.monotonic() + 30
+        with closing(sqlite3.connect(self.project_store.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='lead_outbox'").fetchone():
+                return False
+            rows = db.execute("""SELECT o.channel,o.thread,o.slack_ts,o.metadata FROM lead_meetings m
+                JOIN lead_projects p ON p.channel=m.channel JOIN lead_outbox o ON o.channel=m.channel AND o.thread=m.thread
+                WHERE p.team=? AND p.phase='ready' AND json_extract(m.body,'$.project_work')=1
+                  AND json_extract(m.body,'$.stage') IN ('roles','followup') AND o.state='sent'
+                  AND json_extract(o.metadata,'$.event_type')=? AND o.delivery=json_extract(m.body,?)
+                  AND json_extract(o.metadata,'$.event_payload.recipient_app_id')=?""",
+                (self.scope["team_id"], ROLE_REQUEST, f"$.requests.{self.role}.id", self.scope["app_id"])).fetchall()
+        for channel, thread, ts, raw in rows:
+            data = json.loads(raw)["event_payload"]
+            with self.store.db() as db:
+                seen = db.execute(f"SELECT 1 FROM {self.table} WHERE project=? AND request_id=?",
+                                  (data["project_id"], data["request_id"])).fetchone()
+            if seen or not ts or not self.project_assignment(channel, ts, data):
+                continue
+            page = self.client.conversations_replies(channel=channel, ts=thread, oldest=ts, latest=ts,
+                                                     inclusive=True, include_all_metadata=True, limit=15)
+            for message in page["messages"]:
+                if message.get("ts") != ts or message.get("edited") or metadata(message) != (ROLE_REQUEST, data):
+                    continue
+                if self.receive({"type": "event_callback", "team_id": self.scope["team_id"],
+                                 "api_app_id": self.scope["app_id"], "event": {**message, "channel": channel}}):
+                    return True
+        return False
 
     def receive(self, payload):
         if (payload.get("type"), payload.get("team_id"), payload.get("api_app_id")) != (
@@ -78,6 +153,10 @@ class MeetingReceiver:
         kind, data = metadata(event)
         if kind != ROLE_REQUEST or (data.get("role"), data.get("sender_role"), data.get("recipient_app_id")) != (
                 self.role, "Project_Lead", self.scope["app_id"]):
+            return False
+        if (self.project_store is not None) != (type(data.get("project_work")) is int and data["project_work"] == 1):
+            return False
+        if self.project_store and (not valid_request(data) or data.get("paper_phase", "papers") != "papers"):
             return False
         if "paper_workflow" in data and not valid_request(data):
             return False
@@ -95,9 +174,14 @@ class MeetingReceiver:
             return False
         project, request = data.get("project_id"), data.get("request_id")
         if (not matches(KEY, project) or not matches(KEY, request) or not matches(CHANNEL, channel)
-                or self.projects.get(project) != channel or not matches(TS, thread) or not matches(TS, ts)
+                or not matches(TS, thread) or not matches(TS, ts)
                 or ts <= thread or data.get("agenda_id") != f"M-{channel}-{thread.replace('.', '')}"
                 or not all(is_text(data.get(key), 1500) for key in ("question", "constraints", "expected"))):
+            return False
+        if self.project_store:
+            if not self.project_assignment(channel, ts, data):
+                return False
+        elif self.projects.get(project) != channel:
             return False
         with self.store.db() as db:
             db.execute(f"INSERT OR IGNORE INTO {self.table}(project, request_id, channel, thread, message_ts, body) "
@@ -131,6 +215,26 @@ class MeetingReceiver:
                    and not message.get("hidden") and not message.get("edited")
                    and self.trusted(message) and metadata(message) == (ROLE_REQUEST, data)
                    for message in found["messages"])
+
+    def notify_project_start(self, row):
+        with self.store.db() as db:
+            fresh = db.execute(f"UPDATE {self.table} SET start_notice='sending' WHERE project=? AND request_id=? "
+                               "AND state='reading' AND start_notice=''", (row['project'], row['request_id'])).rowcount
+        if not fresh:
+            return
+        try:
+            # A missing acknowledgement must never repeat the work or keep it from starting.
+            message = self.client.chat_postMessage(channel=row['channel'], thread_ts=row['thread'],
+                text=f"*[접수] {self.role}*\n지정된 원본을 확인하고 맡은 검토 결과를 이 스레드에 공유하겠습니다.",
+                unfurl_links=False, unfurl_media=False,
+                metadata=meta("agent_project_work_received_v1", role=self.role, request_id=row['request_id']))
+            state = 'sent' if message.get('ts') else 'unknown'
+        except Exception as error:
+            self.log.warning("프로젝트 접수 알림 발신 미확인 (%s)", type(error).__name__)
+            state = 'unknown'
+        with self.store.db() as db:
+            db.execute(f"UPDATE {self.table} SET start_notice=? WHERE project=? AND request_id=?",
+                       (state, row['project'], row['request_id']))
 
     def review(self, data):
         source = data.get("pre_read")
@@ -179,11 +283,66 @@ class MeetingReceiver:
                 raise RuntimeError("같은 회의 스레드의 다음 회신을 읽지 못했습니다.")
             cursor = next_cursor
 
-    def prepare_paper(self, row, data, audience):
+    def project_material(self, row, meeting):
+        from Agent.Common.project_sources import read_project_sources
+        refs = meeting.get("source_refs")
+        if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs):
+            raise MissingMaterial("지정된 자료 위치가 저장되지 않았습니다. 리드에게 기존 원본의 위치를 연결해 달라고 알려 주세요.")
+        refs = list(refs)
+        task = meeting["tasks"][self.role]
+        dependencies = task.get("depends", [])
+        dependency_urls = []
+        saved = self.documents.saved_papers(self.scope["team_id"], row["channel"], row["thread"]) if dependencies else []
+        for dependency in dependencies:
+            result = meeting["results"].get(dependency, {})
+            url = result.get("paper_url")
+            if not url or not any(p["role"] == dependency and p["url"] == url
+                                  and p["ts"] == result.get("request_ts") for p in saved):
+                raise MissingMaterial("선행 역할의 원본 문서 저장 결과를 확인해야 합니다. 리드가 같은 안건에서 연결할 수 있습니다.")
+            dependency_urls.append(url)
+        refs = list(dict.fromkeys([*dependency_urls, *refs]))
+        entries = read_project_sources(refs, runtime=Path(self.store.path).parent, executable=self.executable)
+        readable = [entry for entry in entries if entry.get("text", "").strip()]
+        unavailable = [entry for entry in entries if not entry.get("text", "").strip()]
+        if not readable:
+            raise MissingMaterial("지정된 원본의 본문을 읽지 못했습니다. 기존 경로와 연결 계정의 읽기 권한을 확인해 주세요.")
+        for url in dependency_urls:
+            if not any(url in (entry.get("url"), entry.get("source_ref"))
+                       for entry in readable):
+                raise MissingMaterial("선행 역할의 Notion 본문을 읽을 수 없습니다. 해당 페이지의 읽기 권한을 확인해 주세요.")
+        return refs, readable, unavailable
+
+    def prepare_paper(self, row, data, audience, meeting=None):
         work = Path(self.store.path).parent
-        executable = getattr(self.reviewer, "binary", None)
+        executable = self.executable
         generate = partial(structured, runtime=work, executable=executable)
-        if data.get("paper_phase") != "peers":
+        if meeting is not None:
+            refs, sources, unavailable = self.project_material(row, meeting)
+            doc, fields = unversioned_paper(self.role, data, row["channel"], work, executable, generate,
+                                             project_sources=sources,
+                                             owner_brief=meeting['tasks'][self.role].get('owner_brief', ''))
+            if unavailable:
+                doc["body"] += "\n\n본문을 확인하지 못한 자료\n" + "\n".join(
+                    f"{item['name']} — {item.get('unavailable') or '읽기 상태 확인 필요'}" for item in unavailable)
+                fields["evidence"] += f" 본문을 확인하지 못한 자료 {len(unavailable)}건은 문서에 표시했습니다."
+            excerpts = [item['name'] for item in sources if item.get('excerpt')]
+            if excerpts:
+                doc['body'] += "\n\n본문 일부를 읽은 자료\n" + "\n".join(excerpts)
+            reply = {"text": f"*[검토 결과] {self.role}*\n{doc['summary']}", "metadata": meta(
+                ROLE_REPLY, role=self.role, project_work=1, work_status="ready",
+                **{k: data[k] for k in REQUEST_FIELDS}, **fields)}
+            if unavailable or doc["missing"]:
+                reply["text"] += "\n추가 확인이 필요한 항목은 역할 문서에 표시했습니다."
+            if self.role == "Application_Writer" and meeting.get("draft_folder"):
+                from Agent.Common.project_draft import create_review_draft
+                draft = create_review_draft(folder=meeting["draft_folder"], refs=refs, sources=sources,
+                                            project_name=data["project_name"], assignment=data["agenda_id"] + ":Application_Writer",
+                                            runtime=work, executable=executable)
+                draft_link = title_link(draft["title"], draft["url"])
+                reply["text"] += "\n검토용 Google Docs · " + draft_link
+                reply["metadata"]["event_payload"]["draft_url"] = draft["url"]
+                doc["body"] += "\n\n검토용 Google Docs\n" + draft_link
+        elif data.get("paper_phase") != "peers":
             if data.get("pre_read"):
                 reply = self.review(data)
                 doc = opinion_document(data, reply["metadata"]["event_payload"])
@@ -252,6 +411,12 @@ class MeetingReceiver:
         return hits[0] if len(hits) == 1 else None
 
     def process_next(self):
+        if self.project_store:
+            try:
+                if self.recover_project_request():
+                    return True
+            except (OSError, sqlite3.Error, SlackApiError) as error:
+                self.log.warning("프로젝트 검토 요청 복구 지연 (%s)", type(error).__name__)
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(f"SELECT * FROM {self.table} WHERE (state IN ('queued','waiting_paper','ready') OR "
@@ -271,8 +436,12 @@ class MeetingReceiver:
             audience = self.paper_audience(row["channel"]) if formal else None
             keys = self.scope["team_id"], row["channel"], row["thread"], row["message_ts"], self.role
             receipt = self.documents.receipt(self.documents.identifier(*keys)) if new == "checking_paper" else None
-            if self.projects.get(row["project"]) != row["channel"] or (formal and not audience):
+            assignment = self.project_assignment(row["channel"], row["message_ts"], data, reconcile=new == "unknown") if self.project_store else None
+            project_allowed = assignment is not None if self.project_store else self.projects.get(row["project"]) == row["channel"]
+            if not project_allowed or (formal and not audience):
                 state = "rejected"
+            elif assignment and assignment[1] != "sent":
+                state, delay = row["state"], 5
             elif receipt and receipt["state"] == "pending":
                 state, delay = "waiting_paper", 8
             elif (formal and new in {"sending", "unknown"} and (stamp := json.loads(response).get("_audience"))
@@ -281,8 +450,10 @@ class MeetingReceiver:
             elif not self.approved_channel(row["channel"], audience) or not self.original_request(row, data):
                 state = "rejected"
             elif new == "reading" and formal:
+                if assignment:
+                    self.notify_project_start(row)
                 try:
-                    material = self.prepare_paper(row, data, audience)
+                    material = self.prepare_paper(row, data, audience, assignment[0] if assignment else None)
                 except AnalysisError:
                     raise
                 except RuntimeError as error:
@@ -316,6 +487,10 @@ class MeetingReceiver:
             state = "ready"
             problem = {"text": (f"*[검토 자료 확인 대기] {self.role}*\n{error}" if formal else
                                 f"{self.role} 사전 자료 확인 대기 · {row['request_id']}\n{error}")}
+            if self.project_store and audience:
+                problem["metadata"] = meta(ROLE_REPLY, role=self.role, project_work=1, work_status="blocked",
+                    **{k: data[k] for k in REQUEST_FIELDS}, conclusion="자료 확인 대기", evidence="본문·근거 확인이 필요합니다.",
+                    disagreement="검토 대기", impact="선행 검토가 끝나면 다음 역할이 이어갑니다.")
             if formal and audience:
                 problem["_audience"] = scope_stamp(*audience)
             response = encode(problem)
