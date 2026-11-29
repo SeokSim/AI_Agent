@@ -713,7 +713,9 @@ class Meetings:
         owner = self.scope["user_id"]
         if not self.delivery_scope({"channel": channel}, None, user=owner):
             return False
-        messages = self.lookup_thread(channel, thread)
+        # The paginated Slack iterator is single-use. All checks must share the
+        # same complete read, including the question posted before the reply.
+        messages = list(self.lookup_thread(channel, thread))
         source = next((m for m in messages if m.get("ts") == owner_ts and m.get("thread_ts") == thread), None)
         if (not source or source.get("user") != owner or any(source.get(k) for k in
                 ("bot_id", "bot_profile", "app_id", "edited", "hidden")) or source.get("subtype") not in (None, "thread_broadcast")
