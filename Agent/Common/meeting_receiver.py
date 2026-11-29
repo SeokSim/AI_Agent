@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from contextlib import closing
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 import re
 import time
@@ -68,6 +69,10 @@ class MeetingReceiver:
             if project_store is not None and "start_notice" not in {
                     field[1] for field in db.execute(f"PRAGMA table_info({self.table})")}:
                 db.execute(f"ALTER TABLE {self.table} ADD COLUMN start_notice TEXT NOT NULL DEFAULT ''")
+            if project_store is not None and self.role == "Application_Writer":
+                db.execute("""CREATE TABLE IF NOT EXISTS project_writer_reviews (
+                    project TEXT NOT NULL, request_id TEXT NOT NULL, scope TEXT NOT NULL, basis TEXT NOT NULL,
+                    phase TEXT NOT NULL, paper TEXT NOT NULL, PRIMARY KEY(project,request_id))""")
             db.execute(f"UPDATE {self.table} SET state='queued' WHERE state='reading'")
             db.execute(f"UPDATE {self.table} SET state='waiting_paper' WHERE state='checking_paper'")
             db.execute(f"UPDATE {self.table} SET state='unknown' WHERE state='sending'")
@@ -283,7 +288,44 @@ class MeetingReceiver:
                 raise RuntimeError("같은 회의 스레드의 다음 회신을 읽지 못했습니다.")
             cursor = next_cursor
 
-    def project_material(self, row, meeting):
+    def bound_writer_draft(self, row, data, meeting, refs, runtime):
+        from Agent.Common.project_draft import FOLDER, METADATA_FIELDS, NATIVE, _call, verified_draft
+        folder = meeting.get("draft_folder")
+        if self.role != "Application_Writer" or not folder:
+            return None
+        agenda = "M-" + row["channel"] + "-" + row["thread"].replace(".", "")
+        if (data["agenda_id"] != agenda or data["thread_ts"] != row["thread"]
+                or meeting["project"] != row["project"] or data["project_id"] != row["project"]):
+            raise MissingMaterial("검토본을 만든 프로젝트와 안건 스레드가 일치하는지 확인해 주세요.")
+        draft = verified_draft(runtime, agenda + ":" + self.role, folder)
+        if not draft:
+            return None
+        destination = FOLDER.fullmatch(folder)
+        if folder not in refs or not destination:
+            raise MissingMaterial("검토본 작성에 승인한 폴더가 이 프로젝트의 원래 자료 목록에 없습니다.")
+        if draft["title"] != data["project_name"][:105].strip() + " — 검토본":
+            raise MissingMaterial("검증 기록의 검토본과 이 프로젝트의 이름이 다릅니다.")
+        # verified_draft returns only canonical URLs for this role's own checked document IDs.
+        identifier = draft["url"].split("/")[-2]
+        location = _call("get_file_metadata", {"fileId": identifier, "fields": METADATA_FIELDS}, runtime, self.executable)
+        if (location.get("id") != identifier or location.get("title") != draft["title"]
+                or location.get("mime_type") != NATIVE or location.get("parent_ids") != [destination[1]]
+                or location.get("trashed") or location.get("is_trashed")):
+            raise MissingMaterial("검증된 검토본의 실제 문서·이름·저장 위치를 확인해 주세요.")
+        return draft
+
+    def read_writer_draft(self, draft, runtime):
+        from Agent.Common.project_draft import _read_form
+        from Agent.Common.project_sources import _item
+        identifier = draft["url"].split("/")[-2]
+        paragraphs, revision = _read_form(identifier, runtime, self.executable)
+        text = "\n".join(paragraphs[i][0] for i in sorted(paragraphs) if i not in paragraphs.read_only)
+        source = _item(draft["title"], "drive", draft["url"], text)
+        if not revision or not source["text"]:
+            raise MissingMaterial("검증된 Google Docs 검토본의 공유 가능한 본문을 확인해야 합니다.")
+        return source
+
+    def project_material(self, row, meeting, data, *, resume_initial=False):
         from Agent.Common.project_sources import read_project_sources
         refs = meeting.get("source_refs")
         if not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs):
@@ -300,8 +342,19 @@ class MeetingReceiver:
                                   and p["ts"] == result.get("request_ts") for p in saved):
                 raise MissingMaterial("선행 역할의 원본 문서 저장 결과를 확인해야 합니다. 리드가 같은 안건에서 연결할 수 있습니다.")
             dependency_urls.append(url)
+        runtime = Path(self.store.path).parent
+        draft = self.bound_writer_draft(row, data, meeting, refs, runtime)
+        final = bool(draft and len(dependency_urls) == 1 and not resume_initial)
         refs = list(dict.fromkeys([*dependency_urls, *refs]))
-        entries = read_project_sources(refs, runtime=Path(self.store.path).parent, executable=self.executable)
+        own_output = (meeting["draft_folder"], draft["url"].split("/")[-2]) if resume_initial and draft else None
+        entries = read_project_sources(dependency_urls if final else refs, runtime=runtime, executable=self.executable,
+                                       verified_folder_output=own_output)
+        if final:
+            dependency_body = [item for item in entries if item.get("kind") == "notion"
+                               and dependency_urls[0] in (item.get("url"), item.get("source_ref"))]
+            if len(dependency_body) != 1 or not dependency_body[0].get("text", "").strip():
+                raise MissingMaterial("최종 확인에 필요한 선행 담당자의 Notion 원문을 읽을 수 없습니다.")
+            entries = [dependency_body[0], self.read_writer_draft(draft, runtime)]
         readable = [entry for entry in entries if entry.get("text", "").strip()]
         unavailable = [entry for entry in entries if not entry.get("text", "").strip()]
         if not readable:
@@ -310,17 +363,54 @@ class MeetingReceiver:
             if not any(url in (entry.get("url"), entry.get("source_ref"))
                        for entry in readable):
                 raise MissingMaterial("선행 역할의 Notion 본문을 읽을 수 없습니다. 해당 페이지의 읽기 권한을 확인해 주세요.")
-        return refs, readable, unavailable
+        return refs, readable, unavailable, draft, final
+
+    def writer_checkpoint(self, row, data, meeting, audience):
+        if self.role != "Application_Writer" or not meeting.get("draft_folder"):
+            return "", None
+        task = meeting["tasks"][self.role]
+        dependencies = {role: meeting["results"].get(role) for role in task.get("depends", [])}
+        binding = [self.scope["team_id"], self.scope["user_id"], self.scope["app_id"], self.role, scope_stamp(*audience),
+                   row["project"], row["channel"], row["thread"], row["message_ts"], data, task,
+                   meeting["draft_folder"], meeting.get("source_refs"), dependencies]
+        scope = sha256(encode(binding).encode()).hexdigest()
+        with self.store.db() as db:
+            saved = db.execute("SELECT basis,phase,paper FROM project_writer_reviews "
+                               "WHERE project=? AND request_id=? AND scope=?",
+                               (row["project"], row["request_id"], scope)).fetchone()
+        return scope, saved
 
     def prepare_paper(self, row, data, audience, meeting=None):
         work = Path(self.store.path).parent
         executable = self.executable
         generate = partial(structured, runtime=work, executable=executable)
         if meeting is not None:
-            refs, sources, unavailable = self.project_material(row, meeting)
-            doc, fields = unversioned_paper(self.role, data, row["channel"], work, executable, generate,
-                                             project_sources=sources,
-                                             owner_brief=meeting['tasks'][self.role].get('owner_brief', ''))
+            scope, saved = self.writer_checkpoint(row, data, meeting, audience)
+            refs, sources, unavailable, draft, final = self.project_material(
+                row, meeting, data, resume_initial=bool(saved and saved["phase"] == "initial"))
+            review = data
+            brief = meeting["tasks"][self.role].get("owner_brief", "")
+            if final:
+                review = {**data, "question": "선행 검토 문서의 판단이 완성된 지원서에 어떻게 반영됐고, 사용자가 확인할 부분은 무엇인가요?",
+                          "sources": "선행 담당자의 Notion 문서와 검증된 Google Docs 검토본",
+                          "expected": "두 문서에서 대조한 결과와 사용자가 확인할 사항",
+                          "constraints": "이번에 다시 읽은 두 본문의 근거만 사용한다."}
+                brief = "원래 전체 자료를 이번에 다시 검토했다고 쓰지 않는다. 최종 제출은 사용자 판단에 맡긴다."
+            phase = "final" if final else "initial"
+            basis = sha256(encode([phase, refs, sources, unavailable]).encode()).hexdigest() if scope else ""
+            if saved and saved["basis"] == basis and saved["phase"] == phase:
+                doc, fields = json.loads(saved["paper"])
+            else:
+                doc, fields = unversioned_paper(self.role, review, row["channel"], work, executable, generate,
+                                                 project_sources=sources, owner_brief=brief)
+                if saved and saved["phase"] == "initial" and draft and not final:
+                    raise MissingMaterial("작성 이후 원본 내용이 바뀌었습니다. 기존 검토본이 변경된 근거를 반영하는지 새로 확인해야 합니다.")
+                if scope:
+                    with self.store.db() as db:
+                        db.execute("INSERT OR REPLACE INTO project_writer_reviews VALUES(?,?,?,?,?,?)",
+                                   (row["project"], row["request_id"], scope, basis, phase, encode([doc, fields])))
+            if final:
+                doc["body"] += "\n\n이번 최종 확인 범위\n선행 담당자의 Notion 문서와 완성된 Google Docs 검토본을 대조했습니다."
             if unavailable:
                 doc["body"] += "\n\n본문을 확인하지 못한 자료\n" + "\n".join(
                     f"{item['name']} — {item.get('unavailable') or '읽기 상태 확인 필요'}" for item in unavailable)
@@ -335,9 +425,10 @@ class MeetingReceiver:
                 reply["text"] += "\n추가 확인이 필요한 항목은 역할 문서에 표시했습니다."
             if self.role == "Application_Writer" and meeting.get("draft_folder"):
                 from Agent.Common.project_draft import create_review_draft
-                draft = create_review_draft(folder=meeting["draft_folder"], refs=refs, sources=sources,
-                                            project_name=data["project_name"], assignment=data["agenda_id"] + ":Application_Writer",
-                                            runtime=work, executable=executable)
+                if not draft:
+                    draft = create_review_draft(folder=meeting["draft_folder"], refs=refs, sources=sources,
+                                                project_name=data["project_name"], assignment=data["agenda_id"] + ":Application_Writer",
+                                                runtime=work, executable=executable)
                 draft_link = title_link(draft["title"], draft["url"])
                 reply["text"] += "\n검토용 Google Docs · " + draft_link
                 reply["metadata"]["event_payload"]["draft_url"] = draft["url"]

@@ -9,7 +9,9 @@ from unittest.mock import patch
 from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import MissingMaterial
 from Agent.Common.mention_meeting import MentionMeeting
+from Agent.Common.project_sources import read_project_sources as read_folder_sources
 from Agent.Common.tests.test_mention_meeting import MemoryNotion, Slack
+from Agent.Common.tests.test_project_sources import connector
 from Agent.Project_Lead.meeting_protocol import PROJECT_WORK_ROLES, ROLE_REQUEST, meta
 from Agent.Project_Lead.meeting_store import SCHEMA
 
@@ -216,6 +218,207 @@ class ProjectWorkReceiverTest(unittest.TestCase):
             self.assertEqual([call.kwargs['assignment'] for call in create.call_args_list],
                              [AGENDA + ':Application_Writer'] * 2)
             self.assertEqual(create.call_args.kwargs['refs'], self.refs)
+            self.assertEqual(self.generate.call_count, 2)
+            with writer.db() as db:
+                self.assertEqual(db.execute('SELECT COUNT(DISTINCT request_id) FROM project_writer_reviews').fetchone()[0], 2)
+
+    def writer_final_case(self, *, include_folder=True, assignment=None):
+        from Agent.Common import project_draft
+        folder = 'https://drive.google.com/drive/folders/demoInput'
+        self.meeting['draft_folder'] = folder
+        self.refs.extend(['Project/자료' + str(i) for i in range(5)])
+        if include_folder:
+            self.refs.append(folder)
+        analyst = self.engine(ANALYST)
+        event = self.assign(ANALYST)
+        analyst.accept(event)
+        self.drain(analyst)
+        url = self.slack.posts[-1]['metadata']['event_payload']['paper_url']
+        self.meeting['results'][ANALYST] = dict(paper_url=url, request_ts=event['event']['ts'])
+        notion = dict(name='선행 분석', kind='notion', url=url, external=True, text='자료에서 직접 확인한 추천 근거입니다.')
+        self.read.return_value = [notion]
+        writer = self.engine(WRITER)
+        with closing(project_draft._db(self.root / WRITER)) as db, db:
+            db.execute("INSERT INTO drafts(assignment,folder,title,state,document) VALUES(?,?,?,?,?)",
+                       (assignment or AGENDA + ':' + WRITER, folder, '자료 검토 — 검토본', 'verified', 'exampleDoc'))
+        loc = self.enterContext(patch('Agent.Common.project_draft._call', return_value={
+            'id':'exampleDoc', 'title':'자료 검토 — 검토본', 'mime_type':project_draft.NATIVE, 'parent_ids':['demoInput']}))
+        paragraphs = project_draft.FormParagraphs('exampleTab')
+        paragraphs[1] = ('선행 분석을 바탕으로 작성한 실제 검토본입니다.', [])
+        read_form = self.enterContext(patch('Agent.Common.project_draft._read_form', return_value=(paragraphs, 'rev')))
+        create = self.enterContext(patch('Agent.Common.project_draft.create_review_draft'))
+        return writer, url, loc, read_form, create
+
+    def test_verified_writer_checks_two_live_sources_without_changing_original_scope(self):
+        writer, url, loc, read_form, create = self.writer_final_case()
+        originals = self.refs.copy()
+        self.assertEqual(len(originals), 7)
+        writer.accept(self.assign(WRITER, depends=[ANALYST]))
+        self.drain(writer)
+        self.assertEqual(self.read.call_args.args[0], [url])
+        loc.assert_called_once()
+        read_form.assert_called_once()
+        create.assert_not_called()
+        payload = self.slack.posts[-1]['metadata']['event_payload']
+        self.assertEqual(payload['work_status'], 'ready')
+        self.assertIn('exampleDoc', payload['draft_url'])
+        analysis = self.generate.call_args.args[2]
+        self.assertEqual([entry['kind'] for entry in analysis['자료']], ['notion', 'drive'])
+        self.assertIn('다시 검토했다고 쓰지 않는다', analysis['요청'])
+        with closing(sqlite3.connect(self.projects)) as db:
+            saved = json.loads(db.execute('SELECT body FROM lead_meetings WHERE id=?', (AGENDA,)).fetchone()[0])
+        self.assertEqual(saved['source_refs'], originals)
+
+    def test_verified_draft_does_not_replace_missing_owner_folder_approval(self):
+        writer, _, loc, read_form, create = self.writer_final_case(include_folder=False)
+        writer.accept(self.assign(WRITER, depends=[ANALYST]))
+        self.drain(writer)
+        self.assertEqual(self.slack.posts[-1]['metadata']['event_payload']['work_status'], 'blocked')
+        self.assertIn('원래 자료 목록', self.slack.posts[-1]['text'])
+        loc.assert_not_called()
+        read_form.assert_not_called()
+        create.assert_not_called()
+
+    def test_final_delivery_blocks_missing_dependency_and_never_recreates_document(self):
+        writer, _, _, _, create = self.writer_final_case()
+        self.read.return_value = [dict(name='읽기 오류', text='')]
+        writer.accept(self.assign(WRITER, depends=[ANALYST]))
+        self.drain(writer)
+        self.assertEqual(self.slack.posts[-1]['metadata']['event_payload']['work_status'], 'blocked')
+        self.assertIn('선행 담당자', self.slack.posts[-1]['text'])
+        create.assert_not_called()
+
+    def test_draft_from_another_agenda_cannot_trigger_shortened_source_check(self):
+        writer, url, loc, read_form, create = self.writer_final_case(assignment='other-agenda:' + WRITER)
+        create.side_effect = MissingMaterial('새 검토본 대기')
+        writer.accept(self.assign(WRITER, depends=[ANALYST]))
+        self.drain(writer)
+        self.assertEqual(self.read.call_args.args[0], [url, *self.refs])
+        loc.assert_not_called()
+        read_form.assert_not_called()
+        create.assert_called_once()
+
+    def interrupted_writer(self):
+        from Agent.Common import project_draft
+        writer, _, _, _, create = self.writer_final_case(assignment='other-agenda:' + WRITER)
+        self.read.return_value = [*self.read.return_value, *self.sources]
+        self.generate.reset_mock()
+        def write_before_interrupt(**kwargs):
+            with writer.db() as db:
+                paper = db.execute("SELECT phase,paper FROM project_writer_reviews").fetchone()
+                self.assertEqual(paper['phase'], 'initial')
+                self.assertEqual(json.loads(paper['paper'])[0]['summary'], '기준을 나눠 반영했습니다.')
+            with closing(project_draft._db(self.root / WRITER)) as db, db:
+                db.execute("INSERT INTO drafts(assignment,folder,title,state,document) VALUES(?,?,?,?,?)",
+                           (kwargs['assignment'], kwargs['folder'], '자료 검토 — 검토본', 'verified', 'exampleDoc'))
+            raise OSError('검토본 저장 후 작업자 중단')
+        create.side_effect = write_before_interrupt
+        writer.accept(self.assign(WRITER, depends=[ANALYST]))
+        self.slack.identity = ROLES[WRITER]
+        for _ in range(3):
+            writer.process_next()
+            if create.called:
+                break
+        create.assert_called_once()
+        self.generate.assert_called_once()
+        return self.engine(WRITER), create
+
+    def test_saved_opinion_survives_worker_restart_and_notion_publish_retry(self):
+        writer, create = self.interrupted_writer()
+        children = self.notion.children
+        failed = []
+        def fail_once(parent):
+            if not failed:
+                failed.append(True)
+                raise OSError('Notion 일시 중단')
+            return children(parent)
+        with patch.object(self.notion, 'children', side_effect=fail_once):
+            for _ in range(18):
+                with writer.db() as db:
+                    db.execute('UPDATE meeting_requests SET due=0')
+                writer.process_next()
+                with self.docs.db() as db:
+                    db.execute('UPDATE submissions SET due=0')
+                self.docs.publish('T1', self.notion, lambda row: True)
+                if self.slack.posts[-1].get('metadata', {}).get('event_payload', {}).get('draft_url'):
+                    break
+        self.assertEqual(len(failed), 1)
+        self.generate.assert_called_once()
+        create.assert_called_once()
+        ready = [msg for msg in self.slack.posts if msg['app_id'] == ROLES[WRITER]['app_id']
+                 and msg['metadata']['event_payload'].get('work_status') == 'ready']
+        self.assertEqual(len(ready), 1)
+        self.assertIn('paper_url', ready[0]['metadata']['event_payload'])
+
+    def test_changed_source_at_the_same_location_never_reuses_saved_opinion_or_rewrites_docs(self):
+        writer, create = self.interrupted_writer()
+        self.read.return_value = [dict(self.read.return_value[0], text='같은 위치에 새로 편집된 담당자 기준입니다.'), *self.sources]
+        self.drain(writer)
+        self.assertEqual(self.generate.call_count, 2)
+        self.assertEqual(self.slack.posts[-1]['metadata']['event_payload']['work_status'], 'blocked')
+        self.assertIn('원본 내용이 바뀌었습니다', self.slack.posts[-1]['text'])
+        create.assert_called_once()
+
+    def folder_service(self, listing):
+        def service(tool, urls, runtime, executable, *, folder_limit=7):
+            if tool == 'list_folder':
+                children = [dict(id=item, title='같은 제목', url='https://docs.google.com/document/d/' + item + '/edit')
+                            for item in listing[:folder_limit]]
+                return connector(tool, [(urls[0], {'files': children})])
+            return connector(tool, [(url, dict(id=url.split('/')[-2], title='같은 제목', content='근거 자료 ' + url.split('/')[-2]))
+                                    for url in urls])
+        return self.enterContext(patch('Agent.Common.project_sources._drive_call', side_effect=service))
+
+    def writer_with_three_folder_sources(self):
+        folder = 'https://drive.google.com/drive/folders/demoInput'
+        listing = ['inputOne', 'inputTwo', 'inputThree']
+        self.folder_service(listing)
+        reads = []
+        def resolve(refs, **kwargs):
+            rows = read_folder_sources([folder], **kwargs)
+            reads.append([row['text'] for row in rows])
+            return [*self.read.return_value, *rows]
+        self.read.side_effect = resolve
+        writer, create = self.interrupted_writer()
+        listing.insert(0, 'exampleDoc')
+        return writer, create, listing, reads
+
+    def test_restarted_writer_preserves_three_folder_inputs_after_its_result_is_created(self):
+        writer, create, _, reads = self.writer_with_three_folder_sources()
+        first = reads[-1]
+        self.drain(writer)
+        self.assertEqual(len(first), 3)
+        self.assertEqual(first, reads[-1])
+        self.generate.assert_called_once()
+        create.assert_called_once()
+        self.assertEqual(self.slack.posts[-1]['metadata']['event_payload']['work_status'], 'ready')
+
+    def test_user_file_added_alongside_own_result_invalidates_saved_opinion(self):
+        writer, create, listing, reads = self.writer_with_three_folder_sources()
+        listing.insert(1, 'userNew')
+        self.drain(writer)
+        self.assertIn('근거 자료 userNew', reads[-1])
+        self.assertEqual(len(reads[-1]), 4)
+        self.assertEqual(self.generate.call_count, 2)
+        self.assertEqual(self.slack.posts[-1]['metadata']['event_payload']['work_status'], 'blocked')
+        create.assert_called_once()
+
+    def test_only_own_verified_id_is_excluded_before_folder_and_text_budgets(self):
+        folder = 'https://drive.google.com/drive/folders/demoInput'
+        listing = ['exampleDoc', 'inputOne', 'inputTwo', 'inputThree', 'userNew', 'inputFive', 'inputSix']
+        call = self.folder_service(listing)
+        kwargs = dict(runtime=self.root, verified_folder_output=(folder, 'exampleDoc'))
+        rows = read_folder_sources([folder], **kwargs)
+        self.assertEqual([row['url'].split('/')[-2] for row in rows], listing[1:])
+        self.assertTrue(all(row['text'] for row in rows))
+        self.assertEqual(call.call_args_list[0].kwargs['folder_limit'], 8)
+        self.assertNotIn('exampleDoc', repr(call.call_args.args[1]))
+        listing.append('inputSeven')
+        self.assertTrue(any('일부' in row.get('unavailable', '') for row in read_folder_sources([folder], **kwargs)))
+        other = 'https://drive.google.com/drive/folders/demoOther'
+        self.assertTrue(any('exampleDoc' in row['url'] for row in read_folder_sources([other], **kwargs)))
+        explicit = 'https://docs.google.com/document/d/exampleDoc/edit'
+        self.assertEqual(read_folder_sources([explicit], **kwargs)[0]['url'], explicit)
 
     def test_unregistered_sender_and_revoked_membership_cannot_trigger_private_reads(self):
         role = self.engine(ANALYST)
