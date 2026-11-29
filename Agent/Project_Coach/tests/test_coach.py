@@ -64,7 +64,7 @@ class CoachEntrypointTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             isolated = Path(directory)
             files = {
-                "Common": ("slack_settings.py", "slack_reply.py"),
+                "Common": ("slack_settings.py", "slack_reply.py", "slack_receipts.py"),
                 "Project_Coach": ("main.py", "slack_runtime.py", "codex_model.py", "storage.py"),
                 "Position_Analyst": ("slack_runtime.py", "codex_model.py", "storage.py", "evidence.py"),
             }
