@@ -212,9 +212,10 @@ def answer_tool_request(role, client, command, text, files):
 
 
 class WorkspaceTools:
-    def __init__(self, role, runtime, client, scope, *, read_handler=None):
+    def __init__(self, role, runtime, client, scope, *, read_handler=None, receipts=None):
         self.role, self.client, self.scope = role, client, scope
         self.read_handler = read_handler
+        self.receipts = receipts
         self.prefix = ":".join(scope[key] for key in ("team_id", "app_id", "channel_id", "user_id")) + ":"
         self.db = runtime / "workspace_tools.sqlite3"
         with closing(self.connect()) as db, db:
@@ -268,6 +269,15 @@ class WorkspaceTools:
                 return True
             db.execute("INSERT OR IGNORE INTO requests(key,thread,command,text,files) VALUES(?,?,?,?,?)",
                        (key, thread, command, text, json.dumps(files)))
+            pending = self.receipts is not None and db.execute(
+                "SELECT state FROM requests WHERE key=?", (key,)
+            ).fetchone()["state"] in {"queued", "running", "ready"}
+        if pending:
+            action = {"읽기": "연결된 도구로 요청하신 자료를 찾아 읽겠습니다.",
+                      "쓰기": "요청하신 변경과 저장 대상을 확인하겠습니다.",
+                      "첨부": "첨부 파일을 읽고 확인한 내용을 알려드리겠습니다.",
+                      "대화": "이 대화의 앞선 메시지를 확인하겠습니다."}[command]
+            self.receipts.enqueue(payload, action)
         return True
 
     def process_next(self):
@@ -299,6 +309,8 @@ class WorkspaceTools:
                 state = "unknown"
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE requests SET state=? WHERE key=?", (state, request["key"]))
+            if state == "sent" and self.receipts is not None:
+                self.receipts.finish(self.scope["channel_id"], request["key"].rsplit(":", 1)[1])
         return True
 
     def answer(self, request):

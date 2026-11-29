@@ -49,9 +49,13 @@ class Store:
             db.close()
 
     def receive(self, event_id, scope, event):
+        payload = encode(event)
         with self.connection() as db:
-            db.execute("INSERT OR IGNORE INTO inbox(id,scope,received,payload) VALUES(?,?,?,?)",
-                       (event_id, scope, datetime.now(timezone.utc).isoformat(), encode(event)))
+            if db.execute("INSERT OR IGNORE INTO inbox(id,scope,received,payload) VALUES(?,?,?,?)",
+                          (event_id, scope, datetime.now(timezone.utc).isoformat(), payload)).rowcount:
+                return True
+            return db.execute("SELECT 1 FROM inbox WHERE id=? AND scope=? AND payload=? AND done=0",
+                              (event_id, scope, payload)).fetchone() is not None
 
     def next(self):
         with self.connection() as db:
