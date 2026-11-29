@@ -133,14 +133,46 @@ class QueueTests(unittest.TestCase):
         args = client.chat_postMessage.call_args.kwargs
         self.assertNotIn("thread_ts", args)
         self.assertIn("최종 커밋 시험 실패", args["text"])
+        self.assertIn("Agent_Builder", args["text"])
+        self.assertIn("/pull/5/checks", args["text"])
         report = args["metadata"]["event_payload"]["request"]
         self.assertTrue(report.startswith("AutoHold"))
         self.assertEqual(reopened.get(report)["state"], "sent")
         self.assertTrue(reopened.report_hold(SCOPE, 5, info, "protected", "보호 승인 대기"))
+        self.assertTrue(reopened.deliver(client, SCOPE, 13))
+        self.assertEqual(client.chat_postMessage.call_args.kwargs["thread_ts"], "1900000000.000111")
         self.assertTrue(reopened.enqueue_auto(SCOPE, 5, info))
         self.assertTrue(reopened.dispatch(SCOPE, launch=worker, now=15))
         self.assertNotEqual(worker.call_args.args[0], report)
         self.assertEqual(reopened.get(worker.call_args.args[0])["progress"]["automatic"], True)
+
+    def test_retry_notice_and_outcome_share_one_thread_after_uncertain_delivery(self):
+        self.queue.enqueue_auto(SCOPE, 5, self.inspect.return_value)
+        launch, client = Mock(), Mock()
+        self.queue.dispatch(SCOPE, launch=launch, now=1)
+        event = launch.call_args.args[0]
+        self.assertTrue(self.queue.defer(event, now=10, notice="재시도 1회 안내"))
+        client.chat_postMessage.side_effect = TimeoutError()
+        self.assertTrue(self.queue.deliver(client, SCOPE, 15))
+        marker = client.chat_postMessage.call_args.kwargs["metadata"]
+        restarted = ReleaseQueue(self.path)
+        restarted.dispatch(SCOPE, launch=launch, now=130)
+        self.assertTrue(restarted.defer(event, now=135, notice="두 번째 확인"))
+        restarted.dispatch(SCOPE, launch=launch, now=435)
+        restarted.finish(event, "원격 병합·작업자 재연결 확인")
+        # The retry acknowledgement may have reached Slack before its response was lost.
+        self.assertFalse(restarted.deliver(client, SCOPE, 59))
+        root_ts = "1900000000.000110"
+        client.conversations_history.return_value = {"messages": [
+            {"bot_id": SCOPE["bot_id"], "ts": root_ts, "metadata": marker}]}
+        self.assertTrue(restarted.deliver(client, SCOPE, 60))
+        client.chat_postMessage.side_effect = None
+        client.chat_postMessage.return_value = {"channel": SCOPE["channel_id"], "ts": "1900000000.000115"}
+        self.assertTrue(restarted.deliver(client, SCOPE, 61))
+        self.assertEqual(client.chat_postMessage.call_count, 2)
+        self.assertEqual(client.chat_postMessage.call_args.kwargs["thread_ts"], root_ts)
+        self.assertEqual(client.chat_postMessage.call_args.kwargs["text"], "원격 병합·작업자 재연결 확인")
+        self.assertFalse(restarted.deliver(client, SCOPE, 120))
 
     def test_bounded_post_merge_retry_precedes_newer_jobs_and_resumes_original_windows_checkpoint(self):
         worker = Mock()

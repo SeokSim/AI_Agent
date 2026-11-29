@@ -28,6 +28,24 @@ REQUEST = re.compile(
 RESULT_TYPE = "project_lead_release_result"
 
 
+def recovery_action(category, number):
+    checks = f"<https://github.com/SeokSim/AI_Agent/pull/{number}/checks|PR 시험 결과>"
+    return {
+        "records": "Records_Coordinator는 원래 #code-history 통지의 승인과 기록 커밋을 대조합니다. "
+                   "새 보호 승인이 필요하면 해당 원문에서 지정 사용자에게 요청합니다.",
+        "tests": f"Agent_Builder와 변경 담당은 {checks}에서 첫 실패 단계를 확인합니다. "
+                 "실행 환경 문제면 같은 커밋을 재시험하고, 코드 결함이면 수정본의 최종 시험을 확인합니다.",
+        "preflight": "Project_Lead와 변경 담당은 검토 브랜치·원격 main·로컬 편집의 차이를 확인합니다. "
+                     "충돌하는 수정은 보존하고, 어느 내용을 반영할지 결정이 필요할 때만 사용자에게 요청합니다.",
+        "windows": "Project_Lead는 설정 변경 여부와 해당 역할의 작업자 수·새 Slack 연결 로그를 확인합니다. "
+                   "재시작을 마친 역할은 저장된 상태와 대조합니다.",
+        "connection": "Project_Lead는 운영 계정의 GitHub 연결과 원격 PR 상태를 대조합니다. "
+                      "계정 재인증이 필요할 때만 사용자에게 요청합니다.",
+        "evidence": "Project_Lead와 Records_Coordinator가 실제 병합 커밋과 병합 전 승인·시험 증빙을 대조해야 합니다. "
+                    "증빙을 복구할 수 없으면 검증 가능한 후속 변경을 제안합니다.",
+    }.get(category, "Project_Lead는 PR의 현재 상태와 마지막으로 저장된 단계를 대조합니다.")
+
+
 def plain_message(event):
     """Slack quotes, links and formatted examples are never release commands."""
     text = event.get("text")
@@ -151,7 +169,8 @@ class ReleaseQueue:
         except Exception as error:
             reason = str(error) if isinstance(error, ReleaseError) else "GitHub에서 PR 버전을 확인할 수 없습니다."
             snapshot, state = {}, "ready"
-            result = f"*[운영 반영 보류] PR #{number}*\n{reason}\nPR 상태를 확인한 후 새 메시지로 요청해 주세요."
+            result = (f"*[운영 반영 보류] PR #{number}*\n{html.escape(reason, quote=False)}\n"
+                      f"• *재개 방법 :* PR 버전을 확인한 뒤 이 스레드에 `PR #{number} 운영 반영해줘`를 보내 주세요.")
             LOG.warning("운영 반영 접수 시 버전 확인 실패 (%s, %s)", event_id, type(error).__name__)
         with closing(self.connect()) as db, db:
             db.execute("""UPDATE releases SET state=?,progress=?,result=?,due=0
@@ -187,11 +206,13 @@ class ReleaseQueue:
             raise ValueError("확인할 보류 항목과 사유가 필요합니다.")
         key = self.auto_identity(scope, number, info, category)
         result = (f"*[운영 반영 보류] PR #{number}*\n• *대상 커밋 :* `{info['head'][:12]}`\n"
-                  f"• *사유 :* {html.escape(reason, quote=False)}")
+                  f"• *사유 :* {html.escape(reason, quote=False)}\n• *담당과 다음 행동 :* {recovery_action(category, number)}\n"
+                  "• *재확인 :* 리드가 열린 PR의 기록과 최종 시험 상태를 주기적으로 다시 확인합니다.")
+        progress = json.dumps({"head": info["head"], "base": info["base"]})
         with closing(self.connect()) as db, db:
-            inserted = db.execute("""INSERT INTO releases(event_id,pr,team,app,channel,user,thread,ts,state,result)
-                VALUES(?,?,?,?,?,?,'',?,'ready',?) ON CONFLICT(event_id) DO NOTHING""",
-                                  (key, number, *self.audience(scope), key, result))
+            inserted = db.execute("""INSERT INTO releases(event_id,pr,team,app,channel,user,thread,ts,state,result,progress)
+                VALUES(?,?,?,?,?,?,'',?,'ready',?,?) ON CONFLICT(event_id) DO NOTHING""",
+                                  (key, number, *self.audience(scope), key, result, progress))
             return inserted.rowcount == 1
 
     def get(self, event_id):
@@ -219,10 +240,13 @@ class ReleaseQueue:
 
     def finish(self, event_id, result):
         with closing(self.connect()) as db, db:
-            db.execute("UPDATE releases SET state='ready',result=? WHERE event_id=? AND state='running'",
-                       (result, event_id))
+            completed = db.execute("UPDATE releases SET state='ready',result=? WHERE event_id=? AND state='running'",
+                                   (result, event_id))
+            if completed.rowcount:
+                # If Slack was offline throughout recovery, deliver only the current result.
+                db.execute("DELETE FROM releases WHERE event_id=? AND state='ready'", (event_id + "-retry",))
 
-    def defer(self, event_id, *, pending=False, now=None):
+    def defer(self, event_id, *, pending=False, notice=None, now=None):
         """Retry a gated automatic job in place, preserving its pinned pair and checkpoints."""
         delays = (120, 300, 900)
         now = time.time() if now is None else now
@@ -241,6 +265,14 @@ class ReleaseQueue:
             if not pending:
                 progress["transient_retries"] = attempts + 1
                 delay = delays[attempts]
+                if notice and attempts == 0:
+                    # A single notice survives a receiver restart and never starts another release.
+                    notice_key = event_id + "-retry"
+                    db.execute("""INSERT INTO releases(event_id,pr,team,app,channel,user,thread,ts,state,result,progress)
+                        SELECT ?,pr,team,app,channel,user,thread,?,'ready',?,? FROM releases WHERE event_id=?
+                        ON CONFLICT(event_id) DO NOTHING""",
+                               (notice_key, notice_key, notice,
+                                json.dumps({"head": progress["head"], "base": progress["base"]}), event_id))
             # After Windows capture the remote merge may already have succeeded, even
             # if its response was lost. Finish this deployment before starting another.
             state = "running" if progress.get("windows") or progress.get("merge_sha") else "queued"
@@ -306,7 +338,7 @@ class ReleaseQueue:
             db.execute("""UPDATE releases SET state='ready',due=0,result='운영 반영 보류 · PR #' || pr
                 || ' 접수 시 버전 조회가 중단됐습니다. 최신 변경을 확인하고 다시 요청해 주세요.'
                 WHERE state='pinning' AND due<=?""", (now,))
-            row = db.execute("""SELECT event_id,launched,due FROM releases
+            row = db.execute("""SELECT event_id,pr,launched,due FROM releases
                 WHERE team=? AND app=? AND channel=? AND user=? AND (state='running' OR (state='queued' AND due<=?))
                 ORDER BY (state='running') DESC,rowid LIMIT 1""", (*self.audience(scope), now)).fetchone()
             if not row or row["due"] > now or (row["launched"] and now - row["launched"] < 30):
@@ -321,7 +353,9 @@ class ReleaseQueue:
         try:
             launch(row["event_id"])
         except OSError:
-            self.finish(row["event_id"], "운영 반영 작업자를 시작할 수 없습니다. Windows Python 실행 환경을 확인해 주세요.")
+            number = row["pr"]
+            self.finish(row["event_id"], f"*[운영 반영 보류] PR #{number}*\nWindows 배포 작업자를 시작할 수 없습니다. "
+                        f"Project_Lead가 Python 실행 경로를 복구한 뒤 이 스레드에서 `PR #{number} 운영 반영해줘`로 재개할 수 있습니다.")
         return True
 
     @staticmethod
@@ -351,11 +385,25 @@ class ReleaseQueue:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("""SELECT * FROM releases WHERE team=? AND app=? AND channel=? AND user=?
-                AND state IN ('ready','sending') AND due<=? ORDER BY rowid LIMIT 1""",
+                AND state IN ('ready','sending') AND due<=? ORDER BY (state='sending') DESC,rowid LIMIT 1""",
                              (*self.audience(scope), now)).fetchone()
             if not row:
                 return False
-            db.execute("UPDATE releases SET state='sending',due=? WHERE event_id=?", (now + 45, row["event_id"]))
+            if row["state"] == "ready" and not row["thread"] and row["event_id"].startswith("Auto"):
+                # Keep each automatically discovered PR revision in its first report's thread.
+                anchor = db.execute("""SELECT state,thread,posted FROM releases
+                    WHERE team=? AND app=? AND channel=? AND user=? AND pr=? AND event_id GLOB 'Auto*'
+                    AND state IN ('sent','sending') AND event_id!=?
+                    AND json_extract(progress,'$.head')=json_extract(?,'$.head')
+                    AND json_extract(progress,'$.base')=json_extract(?,'$.base')
+                    ORDER BY (state='sent') DESC,rowid LIMIT 1""",
+                    (*self.audience(scope), row["pr"], row["event_id"], row["progress"], row["progress"])).fetchone()
+                if anchor:
+                    if anchor["state"] == "sending":
+                        return False  # The first Slack post may already exist. Reconcile it first.
+                    row = {**row, "thread": anchor["thread"] or anchor["posted"]}
+            db.execute("UPDATE releases SET state='sending',due=?,thread=? WHERE event_id=?",
+                       (now + 45, row["thread"], row["event_id"]))
         marker = {"event_type": RESULT_TYPE, "event_payload": {"request": row["event_id"]}}
         try:
             ts = self.find_result(client, scope, row, marker) if row["state"] == "sending" else None
