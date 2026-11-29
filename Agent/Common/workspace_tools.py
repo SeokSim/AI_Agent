@@ -200,9 +200,21 @@ def run_codex(role, request, materials, write):
     return UNCERTAIN if write else "연결 도구의 답변을 받지 못했습니다."
 
 
+def answer_tool_request(role, client, command, text, files):
+    materials = collect("", files, client, client.token) if files else []
+    if command != "첨부":
+        return run_codex(role, text, materials, command == "쓰기")
+    if not materials:
+        return "파일을 첨부한 메시지에 ‘자료 읽기’를 적어 주세요."
+    blocks = [f"자료 · {item['source']}\n{item.get('text') or item.get('unavailable', '')}"
+              for item in materials]
+    return ("Slack 첨부 읽기 결과\n\n" + "\n\n".join(blocks))[:30000]
+
+
 class WorkspaceTools:
-    def __init__(self, role, runtime, client, scope):
+    def __init__(self, role, runtime, client, scope, *, read_handler=None):
         self.role, self.client, self.scope = role, client, scope
+        self.read_handler = read_handler
         self.prefix = ":".join(scope[key] for key in ("team_id", "app_id", "channel_id", "user_id")) + ":"
         self.db = runtime / "workspace_tools.sqlite3"
         with closing(self.connect()) as db, db:
@@ -249,6 +261,11 @@ class WorkspaceTools:
                      if isinstance(file, dict) and FILE_ID.fullmatch(str(file.get("id", "")))))
         key = self.prefix + ts
         with closing(self.connect()) as db, db:
+            if command == "읽기" and self.read_handler is not None:
+                # A redelivery for a request accepted before the upgrade still belongs to this queue.
+                if not db.execute("SELECT 1 FROM requests WHERE key=?", (key,)).fetchone():
+                    self.read_handler(payload)
+                return True
             db.execute("INSERT OR IGNORE INTO requests(key,thread,command,text,files) VALUES(?,?,?,?,?)",
                        (key, thread, command, text, json.dumps(files)))
         return True
@@ -287,15 +304,8 @@ class WorkspaceTools:
     def answer(self, request):
         if request["command"] == "대화":
             return self.read_conversation(request)
-        files = json.loads(request["files"])
-        materials = collect("", files, self.client, self.client.token) if files else []
-        if request["command"] != "첨부":
-            return run_codex(self.role, request["text"], materials, request["command"] == "쓰기")
-        if not materials:
-            return "파일을 첨부한 메시지에 ‘자료 읽기’를 적어 주세요."
-        blocks = [f"자료 · {item['source']}\n{item.get('text') or item.get('unavailable', '')}"
-                  for item in materials]
-        return ("Slack 첨부 읽기 결과\n\n" + "\n\n".join(blocks))[:30000]
+        return answer_tool_request(self.role, self.client, request["command"], request["text"],
+                                   json.loads(request["files"]))
 
     def read_conversation(self, request):
         ts = request["key"].rsplit(":", 1)[1]
