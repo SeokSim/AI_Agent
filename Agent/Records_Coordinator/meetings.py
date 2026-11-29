@@ -3,6 +3,7 @@
 import re
 
 from Agent.Common.slack_reply import title_link
+from Agent.Common.slack_receipts import RECEIPT_EVENT
 
 from .contracts import CHANGE, IDENTIFIER, QUESTION, Review, TS, Uncertain, digest, fits, line
 from .notion import save_managed_page
@@ -55,7 +56,8 @@ class Meetings:
         records, private_turns = [], set()
         for event in self.slack.thread(thread):
             ts = event.get("ts")
-            if not fits(TS, ts) or event.get("user") == self.slack.user or event.get("bot_id") == self.slack.bot:
+            if (not fits(TS, ts) or event.get("user") == self.slack.user or event.get("bot_id") == self.slack.bot
+                    or (event.get("bot_id") and metadata(event)[0] == RECEIPT_EVENT)):
                 continue
             sender = self.scope.senders.get(event.get("bot_id"))
             if (event.get("bot_id") or event.get("app_id") or event.get("subtype") == "bot_message") and not sender:
@@ -160,7 +162,12 @@ class Meetings:
                 or reply.get("user") != self.scope.slack["user_id"] or reply.get("bot_id") or reply.get("app_id")):
             raise Review("Slack에서 사용자 답변 원문을 다시 확인해 주세요.")
 
-    def answer(self, thread, state, event):
+    @staticmethod
+    def open_questions(state, ts):
+        return [key for key, question in state["questions"].items() if question["ts"] < ts and not any(
+            entry["question_ts"] == question["ts"] for entry in state["decisions"].get(key, []))]
+
+    def answer(self, thread, state, event, verified=None):
         text, ts = event["text"].strip(), event["ts"]
         parsed = re.fullmatch(r"결정\s+([A-Za-z0-9_.-]+)\s+(.+)", text, re.DOTALL)
         for entries in state["decisions"].values():
@@ -173,8 +180,7 @@ class Meetings:
             if key not in state["questions"] or state["questions"][key]["ts"] >= ts:
                 raise Review("이 답변보다 먼저 같은 스레드에 올라온 Project_Lead 결정 질문 ID를 확인해 주세요.")
         else:
-            open_ids = [key for key, question in state["questions"].items() if question["ts"] < ts and not any(
-                entry["question_ts"] == question["ts"] for entry in state["decisions"].get(key, []))]
+            open_ids = self.open_questions(state, ts)
             if not open_ids:
                 return False
             if len(open_ids) != 1:
@@ -182,6 +188,8 @@ class Meetings:
             key, reply = open_ids[0], text
         question = state["questions"][key]
         self.verify_answer_sources(messages, key, question, ts, text)
+        if verified:
+            verified()
         result = self.model.decision(question["question"], reply)
         status, quote = result.get("state"), result.get("quote")
         if status not in {"confirmed", "deferred"} or not isinstance(quote, str) or not quote.strip() or quote not in reply:

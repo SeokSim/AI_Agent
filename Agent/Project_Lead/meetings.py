@@ -64,7 +64,7 @@ class Meetings:
     def recover(self):
         self.state.recover(time.time())
 
-    def receive(self, payload):
+    def receive(self, payload, *, receipts=None):
         if (payload.get("type"), payload.get("team_id"), payload.get("api_app_id")) != (
                 "event_callback", self.scope["team_id"], self.scope["app_id"]):
             return False
@@ -89,7 +89,7 @@ class Meetings:
         row.update(channel=channel, ts=ts, thread_ts=thread, via_metadata=via_metadata, kind=kind)
         bot = event.get("bot_id")
         if channel == self.scope["channel_id"]:
-            if (bot or event.get("app_id") or event.get("user") != self.scope["user_id"]
+            if (bot or event.get("app_id") or event.get("bot_profile") or event.get("user") != self.scope["user_id"]
                     or not isinstance(event.get("text"), str)):
                 return False
             text = event["text"].replace(f"<@{self.scope['bot_user_id']}>", "").strip()
@@ -106,7 +106,10 @@ class Meetings:
                 else:
                     row["roster"] = True
             row["text"] = text
-            self.state.accept(row, event_id, event["user"])
+            if self.state.accept(row, event_id, event["user"]) and receipts:
+                action = ("이 안건의 참여 역할과 초대 범위를 검토하겠습니다." if row.get("roster") else
+                          "프로젝트의 승인 상태를 확인하고 요청하신 채널 작업의 진행 여부를 안내하겠습니다.")
+                receipts.enqueue(payload, action)
             return True
         link = self.state.project_for(channel)
         if not link or link["phase"] not in {"ready", "partial"}:
@@ -125,7 +128,7 @@ class Meetings:
             app = bot_app(event)
             if kind not in BOT_EVENTS or not self.trusted(link, role, bot, app, event.get("user")):
                 return False
-        elif (via_metadata or event.get("app_id") or event.get("subtype") == "bot_message"
+        elif (via_metadata or event.get("app_id") or event.get("bot_profile") or event.get("subtype") == "bot_message"
               or event.get("user") not in link["body"].get("active_users", ())
               or not isinstance(event.get("text"), str)):
             return False
@@ -135,8 +138,34 @@ class Meetings:
             # The mention receiver owns conversational turns, including mentions of other roles.
             return False
         actor = f"{bot}:metadata" if via_metadata else (bot or event["user"])
-        self.state.accept(row, event_id, actor)
+        if self.state.accept(row, event_id, actor) and receipts and not bot:
+            if action := self.meeting_action(row):
+                receipts.enqueue(payload, action, allowed_users=link["body"]["active_users"], guard="lead_meeting")
         return True
+
+    def meeting_action(self, event):
+        text = event["text"].strip()
+        if event["ts"] == event["thread_ts"]:
+            return "회의 목표와 필요한 결정을 확인해 안건을 정리하겠습니다." if text.startswith("회의 ") else None
+        with self.state.db() as db:
+            row = db.execute("SELECT json_extract(body,'$.stage') FROM lead_meetings WHERE channel=? AND thread=?",
+                             (event["channel"], event["thread_ts"])).fetchone()
+        if not row:
+            return None
+        if text == "회의 상태":
+            return "이 회의의 진행 단계와 역할별 회신 상태를 조회하겠습니다."
+        if text == "자료 재확인" and row[0] == "material_pending":
+            return "보류된 회의 자료를 다시 확인하겠습니다."
+        if text == "회의 종합" and row[0] in {"roles", "followup"}:
+            return "현재까지 받은 역할별 의견을 모아 회의 결과를 검토하겠습니다."
+        if text.startswith("회의 발신 미게시 확인 "):
+            return "지정하신 회의 메시지의 발신 기록과 재전송 조건을 확인하겠습니다."
+        if row[0] == "decision" or re.fullmatch(rf"(결정|보류|수정|재개)\s+({KEY})(?:\s+(.+))?", text, re.DOTALL):
+            return "이 회의의 결정 질문과 보내주신 답을 대조하겠습니다."
+        return None
+
+    def receipt_scope(self, channel, user):
+        return self.delivery_scope({"channel": channel}, None, user=user)
 
     def participant(self, project, role):
         bound = project["body"].get("verified", {}).get(role)
@@ -1058,7 +1087,7 @@ class Meetings:
                 self.state.delivery_result(row, "unknown", due=now + 5, error="missing_timestamp")
         return True
 
-    def delivery_scope(self, row, details):
+    def delivery_scope(self, row, details, *, user=None):
         project = self.state.project_for(row["channel"])
         if not project or project["phase"] not in {"ready", "partial"}:
             return False
@@ -1069,6 +1098,8 @@ class Meetings:
         members = self.channels.members(row["channel"])
         allowed = {self.scope["bot_user_id"], *data["active_users"],
                    *(identity["bot_user_id"] for identity in data.get("verified", {}).values())}
+        if user is not None and (user not in data["active_users"] or user not in members):
+            return False
         if members - allowed or not {self.scope["bot_user_id"], data["owner"]} <= members:
             return False
         if details and details["event_type"] in {ROLE_REQUEST, RECORD_REQUEST}:

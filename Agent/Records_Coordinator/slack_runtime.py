@@ -3,10 +3,12 @@
 from datetime import datetime, timedelta, timezone
 import logging
 import re
+import sqlite3
 import threading
 import time
 
 from Agent.Common.slack_reply import slack_reply, title_link
+from Agent.Common.slack_receipts import SlackReceipts
 from Agent.Common.workspace_tools import WorkspaceTools
 
 from .change_history import history_row, read_private, save_notion_row
@@ -20,6 +22,9 @@ from .meetings import Meetings, metadata, permalink
 LOG = logging.getLogger("records_coordinator")
 RECEIPT = "records_receipt_v1"
 KST = timezone(timedelta(hours=9))
+CHANGE_COMMAND = re.compile(r"(상태|재시도|승인)\s+([A-Za-z0-9_.-]{1,64})(?:\s+([0-9a-f]{24}))?")
+CREATE_MINUTES = re.compile(r"회의록(?:\s+작성)?\s+(.+)")
+DECISION_RECEIPT = "이 스레드의 결정 질문과 사용자 답변을 대조하겠습니다."
 
 
 def git_confirmed(state):
@@ -152,10 +157,27 @@ class Worker:
         self.scope, self.store, self.slack, self.git, self.sheets, self.model = scope, store, slack, git, sheets, model
         self.meetings = Meetings(scope, store, slack, model, notion, self.notify)
         self.lead = LeadRecords(scope, store, slack, notion, sheets, approvals)
+        self.receipts = None
+        self.reply_to_ts = None
 
     def history_for(self, channel):
         history = self.scope.change_history
         return history if history and history.channel == channel else None
+
+    def bind_receipts(self, receipts):
+        self.receipts = receipts
+        receipts.register_guard("records", self.receipt_channel)
+
+    def receipt_channel(self, channel, user):
+        if user != self.scope.slack["user_id"]:
+            return False
+        if channel == self.slack.channel:
+            return not self.scope.legacy_channel_retired
+        history = self.history_for(channel)
+        if not history:
+            return False
+        self.slack.check_change_history(history)
+        return True
 
     def intake(self, payload):
         cfg = self.scope.slack
@@ -206,7 +228,41 @@ class Worker:
             observed = {key: event[key] for key in ("ts", "thread_ts", "user", "bot_id", "text", "metadata") if key in event}
         if history:
             observed.update(channel=channel, history_scope=history.version)
-        self.store.receive(payload["event_id"], self.scope.version, observed)
+        waiting = self.store.receive(payload["event_id"], self.scope.version, observed)
+        if waiting and self.receipts and not bot_id:
+            action = self.receipt_action(event, history)
+            if action:
+                self.receipts.enqueue(payload, action, guard="records")
+
+    def receipt_action(self, event, history):
+        text = event["text"].strip()
+        if command := CHANGE_COMMAND.fullmatch(text):
+            return {"상태": "요청한 변경 기록의 현재 상태를 조회하겠습니다.",
+                    "재시도": "변경 기록에서 다시 처리할 단계를 확인하겠습니다.",
+                    "승인": "이 스레드의 변경 기록과 승인 코드를 대조하겠습니다."}[command[1]]
+        if text == "답글 미전송 확인":
+            return "이 스레드에 전송 대기 중인 답글을 확인하겠습니다."
+        if history:
+            if text in {"Notion 본문 미작성 확인", "Notion 이력 미생성 확인"}:
+                return "이 스레드에서 보류된 Notion 기록의 저장 단계를 확인하겠습니다."
+            return None
+        if not text:
+            return None
+        if text == "회의록 상태":
+            return "이 스레드의 회의록 저장 상태를 조회하겠습니다."
+        if text in {"회의록 갱신", "회의록 재시도", "회의록 미생성 확인"}:
+            return "회의록의 마지막 저장 단계와 갱신할 내용을 확인하겠습니다."
+        state = self.store.get("meeting", event.get("thread_ts", event["ts"]))
+        if not state:
+            if create := CREATE_MINUTES.fullmatch(text):
+                if line(create[1], 140):
+                    return "이 스레드의 원문을 확인해 회의록 작성 요청을 검토하겠습니다."
+            return "이 채널에서 사용할 수 있는 기록 요청 형식을 안내하겠습니다."
+        if state.get("scope") == self.scope.version and (
+                re.fullmatch(r"결정\s+[A-Za-z0-9_.-]+\s+.+", text, re.DOTALL)
+                or self.meetings.open_questions(state, event["ts"])):
+            return DECISION_RECEIPT
+        return None
 
     def notify(self, thread, purpose, text, *, channel=None, mark_ts=None):
         channel = channel or self.slack.channel
@@ -216,6 +272,8 @@ class Worker:
         key = digest(identity)[:24]
         if not self.store.get("reply", key):
             reply = {"scope": self.scope.version, "thread": thread, "text": text}
+            if self.reply_to_ts:
+                reply["request_ts"] = self.reply_to_ts
             if channel != self.slack.channel:
                 reply["channel"] = channel
             if mark_ts:
@@ -257,6 +315,8 @@ class Worker:
                         raise
                 else:
                     reply["next"] = time.time() + 60
+                if reply.get("sent") and reply.get("request_ts") and self.receipts:
+                    self.receipts.finish(channel, reply["request_ts"])
             except Exception as error:
                 reply["next"] = time.time() + 60
                 LOG.warning("Slack reply %s pending (%s)", key, type(error).__name__)
@@ -477,7 +537,7 @@ class Worker:
                     reply.update(attempted=False, next=0)
                     self.store.put("reply", key, reply)
             return True
-        command = re.fullmatch(r"(상태|재시도|승인)\s+([A-Za-z0-9_.-]{1,64})(?:\s+([0-9a-f]{24}))?", text)
+        command = CHANGE_COMMAND.fullmatch(text)
         if not command:
             return False
         action, key, approval = command.groups()
@@ -527,7 +587,7 @@ class Worker:
             prior = state["questions"].get(question_id)
             if prior and prior["ts"] >= event["ts"]:
                 return
-        create = re.fullmatch(r"회의록(?:\s+작성)?\s+(.+)", text)
+        create = CREATE_MINUTES.fullmatch(text)
         if not state:
             if not is_question and create and line(create[1], 140) and create[1] not in {"갱신", "재시도", "상태", "미생성 확인"}:
                 state = {"title": create[1], "scope": self.scope.version, "revision": 0,
@@ -550,8 +610,20 @@ class Worker:
                 self.run_meeting(thread, state)
                 if state["pending"]:
                     raise Uncertain("첫 페이지 저장 결과를 확인한 뒤 이 답변을 다시 처리합니다.")
-            if not is_question and text != "회의록 갱신" and not self.meetings.answer(thread, state, event):
-                return
+            if not is_question and text != "회의록 갱신":
+                # A question in the same backlog may only now be visible to the meeting worker.
+                def verified_answer():
+                    if self.receipts:
+                        payload = {"type": "event_callback", "team_id": self.scope.slack["team_id"],
+                                   "api_app_id": self.scope.slack["app_id"], "event_id": event_id,
+                                   "event": {**event, "type": "message", "channel": self.slack.channel}}
+                        try:
+                            self.receipts.enqueue(payload, DECISION_RECEIPT, guard="records")
+                        except sqlite3.Error as error:
+                            LOG.warning("결정 답변 접수 안내 저장 실패 (%s)", type(error).__name__)
+
+                if not self.meetings.answer(thread, state, event, verified_answer):
+                    return
         state.pop("rendered", None)
         self.meetings.sync_questions(self.slack.thread(thread), state)
         state.update(revision=state["revision"] + 1, pending=True, event=event_id)
@@ -619,6 +691,7 @@ class Worker:
         change_notice = bool(event.get("bot_id")) and metadata(event)[0] == CHANGE
         # Slack can deliver the same notice as a message and as a metadata event.
         reply_key = f"change-notice:{event['ts']}" if history and change_notice else job["id"]
+        self.reply_to_ts = None if event.get("bot_id") else event["ts"]
         try:
             if change_notice:
                 self.record(event, job["received"], thread, job["id"], channel)
@@ -636,6 +709,8 @@ class Worker:
             LOG.warning("Event %s needs retry (%s)", job["id"], type(error).__name__)
             self.notify(thread, "review:" + reply_key, "처리가 지연됐습니다. 같은 스레드에서 질문이나 요청을 다시 보내 주세요.",
                         channel=channel)
+        finally:
+            self.reply_to_ts = None
         self.store.finish(job["id"])
         return True
 
@@ -649,12 +724,17 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
     hello, valid, wake = threading.Event(), threading.Event(), threading.Event()
     serving = worker is not None or workspace_only
     retired = slack.legacy_channel_retired is True
-    workspace = (WorkspaceTools("Records_Coordinator", runtime, slack.client, slack.scope)
+    scope = {**slack.scope, "bot_user_id": slack.user}
+
+    receipts = (SlackReceipts(runtime, slack.client, scope, validate_channel=lambda ch: not (retired and ch == slack.channel))
+                if serving else None)
+    workspace = (WorkspaceTools("Records_Coordinator", runtime, slack.client, slack.scope, receipts=receipts)
                  if serving and not retired else None)
-    mentions = (MentionMeeting("Records_Coordinator", runtime, slack.client, {**slack.scope, "bot_user_id": slack.user},
-                               executable=executable)
+    mentions = (MentionMeeting("Records_Coordinator", runtime, slack.client, scope,
+                               executable=executable, receipts=receipts)
                 if serving else None)
     if worker:
+        worker.bind_receipts(receipts)
         worker.lead.documents = mentions.documents
 
     def may_publish(row):
@@ -689,6 +769,8 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
     socket.message_listeners.append(handshake)
     socket.socket_mode_request_listeners.append(receive)
     try:
+        if receipts:
+            receipts.start()
         socket.connect()
         if not hello.wait(15) or not valid.is_set():
             raise Review("Socket Mode의 앱 ID와 앱 수준 토큰을 확인해 주세요.")
@@ -704,3 +786,5 @@ def connect(slack, app_token, app_id, runtime, worker=None, *, workspace_only=Fa
             wake.clear()
     finally:
         socket.close()
+        if receipts:
+            receipts.close()

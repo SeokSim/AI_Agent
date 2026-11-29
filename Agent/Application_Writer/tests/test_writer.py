@@ -82,6 +82,21 @@ class WriterTest(unittest.TestCase):
         Writer(self.store, model, self.root).process(request)
         return model
 
+    def test_receipt_for_each_authorized_draft_and_followup(self):
+        from Agent.Common.slack_receipts import SlackReceipts
+
+        slack = FakeSlack()
+        receipts = SlackReceipts(self.root, slack, SCOPE)
+        root = event(1, "초안을 써 줘.")
+        reply = event(2, "문장 하나를 고쳐 줘.", root["event"]["ts"])
+        for payload in (root, reply, reply, event(3, "다른 사용자", user="UOTHER")):
+            accept(self.store, SCOPE, payload, receipts=receipts)
+        while receipts.post_next():
+            pass
+        self.assertEqual([item["thread_ts"] for item in slack.sent], [root["event"]["ts"]] * 2)
+        self.assertIn("글의 목적", slack.sent[0]["text"])
+        self.assertIn("이전 본문", slack.sent[1]["text"])
+
     def test_plain_reply_restart_restore_and_other_thread(self):
         text = "첫 문단은 접수 기준입니다.\n\n둘째 문단은 검증입니다.\n\n마지막 문단입니다."
         first = self.accept(1, "초안을 써 줘.")

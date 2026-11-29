@@ -103,7 +103,7 @@ class Manager:
             if notify is not None:
                 notify(stage)
 
-        progress("요청을 받았습니다. 대상 프로젝트와 필요한 자료 범위를 확인하고 있습니다.")
+        self.store.save_request_stage(key, "대상 프로젝트와 필요한 자료 범위를 확인하고 있습니다.")
         outcome = "요청에 대한 답변을 작성했습니다."
         try:
             existing = self.store.operation(key)

@@ -23,12 +23,12 @@ LOG = logging.getLogger("application_writer")
 TIMESTAMP = re.compile(r"^\d+\.\d{6}$")
 
 
-def accept(store, scope, payload):
+def accept(store, scope, payload, *, receipts=None):
     event = payload.get("event", {})
     if (payload.get("type") != "event_callback" or payload.get("team_id") != scope["team_id"]
             or payload.get("api_app_id") != scope["app_id"] or event.get("type") != "message"
             or event.get("channel") != scope["channel_id"] or event.get("user") != scope["user_id"]
-            or event.get("bot_id") or event.get("app_id") or event.get("hidden")
+            or event.get("bot_id") or event.get("app_id") or event.get("bot_profile") or event.get("hidden")
             or event.get("subtype") not in (None, "file_share")):
         return False
     event_id, ts = payload.get("event_id"), event.get("ts")
@@ -40,7 +40,12 @@ def accept(store, scope, payload):
     attachments = len(event.get("files") or [])
     if not text.strip() and not attachments:
         return False
-    return store.accept(event_id, ts, thread, text, attachments)
+    accepted = store.accept(event_id, ts, thread, text, attachments)
+    if receipts and (accepted or store.is_queued(ts, thread)):
+        action = ("이 스레드의 이전 본문과 새 요청을 확인해 답하겠습니다." if thread != ts else
+                  "요청하신 글의 목적과 조건을 확인해 본문이나 검토 의견을 작성하겠습니다.")
+        receipts.enqueue(payload, action)
+    return accepted
 
 
 def identity(settings):
@@ -77,7 +82,7 @@ def identity(settings):
 
 
 @contextmanager
-def connected(client, app_token, scope, store=None, wake=None, workspace=None, mentions=None):
+def connected(client, app_token, scope, store=None, wake=None, workspace=None, mentions=None, receipts=None):
     from slack_sdk.socket_mode import SocketModeClient
     from slack_sdk.socket_mode.response import SocketModeResponse
 
@@ -98,7 +103,7 @@ def connected(client, app_token, scope, store=None, wake=None, workspace=None, m
         try:
             if store is not None and matching_app.is_set() and request.type == "events_api":
                 if ((workspace and workspace.accept(request.payload)) or (mentions and mentions.accept(request.payload))
-                        or accept(store, scope, request.payload)):
+                        or accept(store, scope, request.payload, receipts=receipts)):
                     wake.set()
             connection.send_socket_mode_response(SocketModeResponse(envelope_id=request.envelope_id))
         except Exception as error:
@@ -107,19 +112,23 @@ def connected(client, app_token, scope, store=None, wake=None, workspace=None, m
     socket.message_listeners.append(hello)
     socket.socket_mode_request_listeners.append(receive)
     try:
+        if receipts:
+            receipts.start()
         socket.connect()
         if not ready.wait(15) or not matching_app.is_set():
             raise ValueError("Socket Mode에서 전용 앱 ID를 확인하지 못했습니다. 앱 수준 토큰을 확인하세요.")
         yield socket
     finally:
         socket.close()
+        if receipts:
+            receipts.close()
 
 
 def delivery_key(post):
     return f"{post['id']}:{post['request_id']}:{post['part']}"
 
 
-def send(store, client, scope, post, now):
+def send(store, client, scope, post, now, *, receipts=None):
     from slack_sdk.errors import SlackApiError
 
     try:
@@ -144,11 +153,13 @@ def send(store, client, scope, post, now):
     else:
         if slack_ts := response.get("ts"):
             store.delivery(post["id"], "sent", slack_ts)
+            if receipts:
+                receipts.finish(scope["channel_id"], post["ts"])
         else:
             store.delivery(post["id"], "unknown", due=now + 5)
 
 
-def reconcile(store, client, scope, post, now):
+def reconcile(store, client, scope, post, now, *, receipts=None):
     retry = 120
     try:
         cursor = None
@@ -162,6 +173,8 @@ def reconcile(store, client, scope, post, now):
                             and (metadata.get("event_payload") or {}).get("delivery_key") == delivery_key(post)
                             and message.get("ts")):
                         store.delivery(post["id"], "sent", message["ts"])
+                        if receipts:
+                            receipts.finish(scope["channel_id"], post["ts"])
                         return
             cursor = page.get("response_metadata", {}).get("next_cursor")
             if not cursor:
@@ -198,6 +211,7 @@ def single_worker(runtime):
 
 def serve(runtime, settings, store, model):
     from Agent.Common.mention_meeting import MentionMeeting
+    from Agent.Common.slack_receipts import SlackReceipts
 
     with single_worker(runtime):
         client, token, scope = identity(settings)
@@ -206,17 +220,18 @@ def serve(runtime, settings, store, model):
         store.recover()
         wake = threading.Event()
         worker = Writer(store, model, ROOT.parent.parent)
-        workspace = WorkspaceTools("Application_Writer", runtime, client, scope)
-        mentions = MentionMeeting("Application_Writer", runtime, client, scope, executable=model.binary)
-        with connected(client, token, scope, store, wake, workspace, mentions):
+        receipts = SlackReceipts(runtime, client, scope)
+        workspace = WorkspaceTools("Application_Writer", runtime, client, scope, receipts=receipts)
+        mentions = MentionMeeting("Application_Writer", runtime, client, scope, executable=model.binary, receipts=receipts)
+        with connected(client, token, scope, store, wake, workspace, mentions, receipts):
             LOG.info("Socket Mode 준비 완료 · %s", encode(scope))
             send_after = 0
             while not (runtime / "stop").exists():
                 now = time.time()
                 if post := store.next_outbox("unknown", now):
-                    reconcile(store, client, scope, post, now)
+                    reconcile(store, client, scope, post, now, receipts=receipts)
                 if time.monotonic() >= send_after and (post := store.next_outbox("pending", now)):
-                    send(store, client, scope, post, now)
+                    send(store, client, scope, post, now, receipts=receipts)
                     send_after = time.monotonic() + 1.05
                     continue
                 if workspace.process_next() or mentions.process_next():

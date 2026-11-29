@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from Agent.Common.meeting_documents import MeetingDocuments
 from Agent.Common.meeting_material import MissingMaterial, closing_request, source_material, write_paper
 from Agent.Common.meeting_peer_review import compare_papers
+from Agent.Common.slack_receipts import RECEIPT_EVENT
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Common.workspace_tools import meeting_writing_guide
 from Agent.Project_Lead.meeting_protocol import ROLE_NAMES, metadata
@@ -279,8 +280,11 @@ def room(team, owner, channel, registry_path=REGISTRY, projects_path=PROJECTS):
 
 class MentionMeeting:
     def __init__(self, role, runtime, client, scope, *, registry_path=None, projects_path=None,
-                 respond=None, executable=None, documents=None, research=None, recover=True):
+                 respond=None, executable=None, documents=None, research=None, recover=True, receipts=None):
         self.role, self.runtime, self.client, self.scope = role, Path(runtime), client, scope
+        self.receipts = receipts
+        if receipts is not None:
+            receipts.register_guard("mention", self.receipt_allowed)
         self.executable = executable
         self.documents = documents if documents is not None else MeetingDocuments()
         self.research = research or partial(structured, runtime=self.runtime, executable=executable)
@@ -316,6 +320,21 @@ class MentionMeeting:
         if not people or (own.get("app_id"), own.get("bot_user_id")) != (self.scope["app_id"], self.scope["bot_user_id"]):
             return None
         return roster, people
+
+    def receipt_allowed(self, channel, user):
+        audience = self.audience(channel)
+        if not audience or user not in audience[1]:
+            return False
+        self.check_private(channel)
+        return True
+
+    def acknowledge(self, channel, message, people):
+        if self.receipts is not None and is_person(message, people):
+            action = ("논의와 결정 사항을 확인해 회의록을 정리하겠습니다." if closing_request(message["text"])
+                      else "이 스레드의 질문과 앞선 의견을 읽고 답하겠습니다.")
+            payload = {"type": "event_callback", "team_id": self.scope["team_id"], "api_app_id": self.scope["app_id"],
+                       "event": {"type": "message", **message, "channel": channel}}
+            self.receipts.enqueue(payload, action, allowed_users=people, guard="mention")
 
     def project_title(self, team, channel):
         if self.projects.is_file():
@@ -407,6 +426,7 @@ class MentionMeeting:
                     or self.formal_thread(channel, thread)):
                 return False
             received_app = event["app_id"]
+        explicit = is_person(event, people) and bot_user in targets
         with self.db() as db:
             if is_person(event, people) and targets:
                 db.execute("""INSERT INTO thread_address VALUES(?,?,?,?,?,?)
@@ -417,6 +437,13 @@ class MentionMeeting:
             db.execute("INSERT OR IGNORE INTO turns(app,team,channel,ts,thread,state,response) VALUES(?,?,?,?,?,'queued',?)",
                        (self.scope["app_id"], self.scope["team_id"], channel, ts, thread,
                         json.dumps({"received_review_app": received_app}) if received_app else None))
+            if self.receipts is not None and explicit:
+                pending = db.execute("SELECT state FROM turns WHERE app=? AND team=? AND channel=? AND ts=?",
+                                     (*thread_key[:3], ts)).fetchone()["state"] in {"queued", "reading"}
+            else:
+                pending = False
+        if pending:
+            self.acknowledge(channel, event, people)
         return True
 
     def messages(self, row, latest=None, *, include_changes=False):
@@ -426,7 +453,7 @@ class MentionMeeting:
                                                      latest=latest, inclusive=True, limit=100, include_all_metadata=True)
             for message in page["messages"]:
                 if include_changes or ((message.get("thread_ts") or message.get("ts")) == row["thread"]
-                                       and not message.get("hidden")):
+                                       and not message.get("hidden") and metadata(message)[0] != RECEIPT_EVENT):
                     yield message
             cursor = (page.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
@@ -528,6 +555,8 @@ class MentionMeeting:
                 return None
             if not closing and not mentions(current["text"]) and root and formal_request(root["text"]):
                 return None
+            # An unmentioned continuation is addressed only after checking the original thread.
+            self.acknowledge(row["channel"], current, people)
         else:
             role = sender(current, roster)
             kind, note = metadata(current)
@@ -857,6 +886,8 @@ class MentionMeeting:
                         reply = self.client.chat_postMessage(channel=row["channel"], thread_ts=row["thread"],
                                                              unfurl_links=False, unfurl_media=False, **wire)
                         state = next_state if reply.get("ts") else "unknown"
+                        if self.receipts is not None and state != "unknown":
+                            self.receipts.finish(row["channel"], row["ts"])
                         if next_state == "archiving" and state != "unknown":
                             answer["_post_ts"] = reply["ts"]
                     else:

@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager, nullcontext
 import html
 import json
 import logging
@@ -7,15 +8,19 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
+import time
 import tomllib
 
 from Agent.Common.slack_settings import read_slack_settings
+from Agent.Common.workspace_tools import COMMAND, answer_tool_request
 from Agent.Position_Analyst.codex_model import AnalysisError, split_message
 from Agent.Position_Analyst.slack_runtime import TS, incoming, single_instance
-from Agent.Project_Coach.slack_runtime import Service as SlackService, connect
+from Agent.Project_Coach.slack_runtime import AMBIGUOUS_API_ERRORS, Service as SlackService, connect
 from Agent.Project_Coach.storage import encode
 
 from .codex_model import CodexLead
+from .meeting_protocol import permalink
 from .meetings import Meetings
 from .storage import Store
 
@@ -75,10 +80,82 @@ class Service(SlackService):
         self.scope = scope
         self.lead = lead
         self.meetings = meetings
+        self.receipt_lock = None
+
+    def post_receipt(self, now):
+        from slack_sdk.errors import SlackApiError
+
+        request = self.store.claim_receipt(now)
+        if not request:
+            return False
+        ts, thread = request["request_ts"], request["thread"]
+        channel = self.scope["channel_id"]
+        link = permalink(channel, ts)
+        if ts != thread:
+            link += f"?thread_ts={thread}&cid={channel}"
+        if request["kind"] == "status":
+            action = "이 스레드에 저장한 확정 결정을 조회하겠습니다."
+        elif (tool := COMMAND.fullmatch(request["text"])) and tool[1] == "읽기":
+            action = "지정한 자료를 읽고 요청하신 내용을 찾아 정리하겠습니다."
+        else:
+            action = "이 스레드의 요청과 기존 결정을 검토해 다음 행동을 정리하겠습니다."
+        delivery_notice = {
+            "unknown": "앞선 답글의 게시 여부를 확인한 뒤 이 요청의 결과를 보낼 수 있습니다.",
+            "rejected": "Slack이 앞선 답글 전송을 거절했습니다. 전송 문제를 해결한 뒤 이 요청의 결과를 보낼 수 있습니다.",
+        }.get(request["blocked_delivery"], "결과를 이 스레드에 남기겠습니다.")
+        try:
+            sent = self.client.chat_postMessage(
+                channel=channel, thread_ts=thread, unfurl_links=False, unfurl_media=False,
+                text=f"[접수] <{link}|요청을 확인했습니다.> {action} {delivery_notice}",
+            )
+        except SlackApiError as error:
+            status, code = error.response.status_code, error.response.get("error")
+            if status == 429 or code == "ratelimited":
+                delay = str(error.response.headers.get("Retry-After", "5"))
+                self.store.receipt_posted(ts, "pending", due=now + (max(1, int(delay)) if delay.isdigit() else 5))
+                return True
+            state = "unknown" if status >= 500 or code in AMBIGUOUS_API_ERRORS else "rejected"
+            self.store.receipt_posted(ts, state)
+        except Exception as error:
+            LOG.warning("접수 메시지 게시 결과 불명 (%s, %s)", ts, type(error).__name__)
+            self.store.receipt_posted(ts, "unknown")
+        else:
+            posted_ts = sent.get("ts")
+            self.store.receipt_posted(ts, "sent" if posted_ts else "unknown", posted_ts)
+        return True
+
+    @contextmanager
+    def deliver_receipts(self):
+        # The model can be busy on another turn when Slack delivers a new reply.
+        stop = threading.Event()
+        lock = threading.Lock()
+
+        def send():
+            while not stop.is_set():
+                try:
+                    with lock:
+                        posted = self.post_receipt(time.time())
+                except Exception:
+                    LOG.exception("접수 메시지 대기열 확인 실패")
+                    posted = False
+                stop.wait(1.05 if posted else 0.4)
+
+        self.receipt_lock = lock
+        worker = threading.Thread(target=send, name="project-lead-receipts", daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+            self.receipt_lock = None
 
     def receive(self, payload):
-        if self.meetings and self.meetings.receive(payload):
+        if self.meetings and self.meetings.receive(payload, receipts=self.receipts):
             return True
+        return self.receive_conversation(payload)
+
+    def receive_conversation(self, payload):
         event = incoming(payload, self.scope)
         if not event:
             return False
@@ -97,7 +174,18 @@ class Service(SlackService):
             self.store.finish(request, reply, split_message(reply))
             return True
         text = request["text"]
-        if json.loads(request["files"]):
+        files = json.loads(request["files"])
+        tool = COMMAND.fullmatch(text)
+        if tool and tool[1] == "읽기":
+            try:
+                reply = answer_tool_request("Project_Lead", self.client, "읽기", tool[2], files)
+            except Exception as error:
+                LOG.warning("도구 읽기 실패 (%s, %s)", request["ts"], type(error).__name__)
+                reply = "요청 자료 또는 연결 도구를 읽지 못했습니다."
+            # This answer is thread context; reading a document never changes confirmed decisions.
+            self.store.finish(request, reply, split_message(reply))
+            return True
+        if files:
             text += "\n[첨부 본문이 제공되지 않았습니다. 판단에 필요한 부분은 텍스트로 요청하세요.]"
         try:
             answer = self.lead.ask(text, self.store.history(request), decisions)
@@ -115,6 +203,16 @@ class Service(SlackService):
         return True
 
     def post_next(self, now):
+        if self.receipt_lock is not None:
+            if not self.receipt_lock.acquire(blocking=False):
+                return False
+            try:
+                return self.post_receipt(now) or self.post_answer(now)
+            finally:
+                self.receipt_lock.release()
+        return self.post_answer(now)
+
+    def post_answer(self, now):
         if self.meetings and self.meetings.delivered(now):
             return True
         return super().post_next(now)
@@ -177,8 +275,9 @@ def main(argv=None):
                                         directory_roles=directory, documents=MeetingDocuments())
                     meetings.recover()
                 service = Service(store, client, scope, model, meetings)
-                connect(service, token, RUNTIME, listening=args.command == "serve", role="Project_Lead",
-                        executable=model.binary)
+                with service.deliver_receipts() if args.command == "serve" else nullcontext():
+                    connect(service, token, RUNTIME, listening=args.command == "serve", role="Project_Lead",
+                            executable=model.binary)
                 if args.command == "check":
                     print(encode({**scope, "socket_mode": True, "codex_login": True}))
             finally:

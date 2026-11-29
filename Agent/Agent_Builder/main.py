@@ -67,6 +67,8 @@ def codex_reply(text, history, work):
 
 
 class BuilderService(transport.Service):
+    analysis_receipt = "이 스레드의 요구사항을 설계 기준과 대조해 구축 방향을 정리하겠습니다."
+
     def analyze_next(self):
         request = self.store.next_request("analysis")
         if request is None:

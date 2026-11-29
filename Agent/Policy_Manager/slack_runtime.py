@@ -74,7 +74,10 @@ class Service(SlackService):
             return False
         event["text"] = html.unescape(event["text"])
         event["kind"] = "analysis"
-        return self.store.accept(event)
+        accepted = self.store.accept(event)
+        if self.receipts and (accepted or self.store.is_queued(event["ts"], event["thread"])):
+            self.receipts.enqueue(payload, "관련 운영 기준을 찾아 이 요청에 어떻게 적용되는지 정리하겠습니다.")
+        return accepted
 
     def process_next(self):
         request = self.store.next_request()
@@ -106,7 +109,7 @@ def run(args):
         logger.setLevel(logging.INFO)
     logging.getLogger("slack_sdk").setLevel(logging.CRITICAL)
     try:
-        store = Store(RUNTIME / "state.sqlite3")
+        store = Store(RUNTIME / "state.sqlite3", conversation_receipts=False)
         if args.slack_command == "status":
             print(encode(store.report()))
             return 0

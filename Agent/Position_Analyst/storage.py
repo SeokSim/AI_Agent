@@ -58,7 +58,7 @@ class Store:
                 raise ValueError("저장된 Slack 설정과 현재 설정이 다릅니다. 운영 안내의 설정 변경 절차를 확인하세요.")
             db.execute("INSERT OR IGNORE INTO scope VALUES (?)", (scope,))
 
-    def accept(self, event):
+    def accept(self, event, *, receipt=None):
         with self.db() as db:
             cursor = db.execute("""INSERT OR IGNORE INTO requests
                 (event_id, channel, thread, ts, kind, text, files, stage, stage_at)
@@ -67,9 +67,9 @@ class Store:
                  event["kind"], event["text"], encode(event["files"]), now()))
             if not cursor.rowcount:
                 return False
-            if event["kind"] == "analysis":
+            if receipt:
                 db.execute("INSERT INTO outbox(request_id, part, body) VALUES (?, -2, ?)",
-                           (cursor.lastrowid, "접수했습니다. 이 스레드에서 분석을 이어갑니다."))
+                           (cursor.lastrowid, receipt))
             return True
 
     def recover(self):
@@ -159,6 +159,9 @@ class Store:
             if not row:
                 raise ValueError("답글 번호를 찾을 수 없습니다.")
             db.execute("UPDATE outbox SET state=?, slack_ts=?, due=? WHERE id=?", (state, slack_ts, due, outbox_id))
+            if state == "sent" and row["part"] > -2:
+                db.execute("""UPDATE outbox SET state='superseded' WHERE request_id=?
+                              AND part=-2 AND state='pending'""", (row["request_id"],))
             if row["part"] < 0:
                 return
             request_id = row["request_id"]

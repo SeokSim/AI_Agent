@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from Agent.Common.slack_receipts import SlackReceipts
 from Agent.Policy_Manager.codex_model import CodexPolicy
 from Agent.Policy_Manager import slack_runtime
 from Agent.Policy_Manager.slack_runtime import Service
@@ -28,16 +29,24 @@ def event(number, text, *, thread=None, user="U1", channel="C1"):
 class SlackPolicyTests(unittest.TestCase):
     def test_authorized_thread_context_and_duplicate_delivery(self):
         with TemporaryDirectory() as work:
-            store = Store(Path(work) / "state.sqlite3")
+            store = Store(Path(work) / "state.sqlite3", conversation_receipts=False)
             model = Mock()
             model.ask.side_effect = ["공통 설정 안내", "문단 구조 안내", "새 안건"]
             service = Service(store, Mock(), SCOPE, model)
+            service.receipts = SlackReceipts(work, service.client, SCOPE)
+            service.client.chat_postMessage.return_value = {"ts": "1795796100.000001"}
             first = event(1, "설정이 어디에 있나요?")
             thread = first["event"]["ts"]
             self.assertFalse(service.receive(event(4, "다른 사용자", user="U3")))
             self.assertFalse(service.receive(event(5, "다른 채널", channel="C9")))
             self.assertTrue(service.receive(first))
             self.assertFalse(service.receive(first))
+            self.assertTrue(service.receipts.post_next())
+            self.assertFalse(service.receipts.post_next())
+            notice = service.client.chat_postMessage.call_args.kwargs
+            self.assertEqual(notice["thread_ts"], thread)
+            self.assertIn("운영 기준", notice["text"])
+            model.ask.assert_not_called()
             self.assertTrue(service.process_next())
             self.assertTrue(service.receive(event(2, "Markdown은요?", thread=thread)))
             self.assertTrue(service.process_next())
@@ -47,6 +56,7 @@ class SlackPolicyTests(unittest.TestCase):
             self.assertEqual(model.ask.call_args_list[2].args[1], [])
             with store.db() as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE thread=?", (thread,)).fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT count(*) FROM lead_receipts").fetchone()[0], 0)
 
     def test_model_uses_current_policy_and_read_only_cli(self):
         model = CodexPolicy(executable="codex.exe")

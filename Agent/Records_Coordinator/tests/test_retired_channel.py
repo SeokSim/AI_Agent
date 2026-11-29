@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from Agent.Common.slack_receipts import RECEIPT_EVENT, SlackReceipts
 from Agent.Records_Coordinator.contracts import Review, Scope
 from Agent.Records_Coordinator.slack_runtime import Slack, Worker, connect
 from Agent.Records_Coordinator.storage import Store
@@ -149,3 +150,69 @@ class RetiredChannelTests(unittest.TestCase):
                 ids = {row["id"] for row in db.execute("SELECT id FROM inbox")}
                 self.assertEqual(ids, {"EvLegacy", "EvOwner"})
             self.assertEqual(store.get("scope_review", "EvLegacy")["retired_channel"], self.legacy)
+
+    def test_only_accepted_history_command_gets_preview_before_approval_check(self):
+        scope = Scope.read(self.data)
+        slack, client, members, _ = self.open_slack(scope)
+        with TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state.sqlite3")
+            worker = Worker(scope, store, slack, Mock(), Mock(), Mock(), Mock())
+            receipts = SlackReceipts(folder, client, {**scope.slack, "bot_user_id": slack.user})
+            worker.bind_receipts(receipts)
+            valid = "b" * 24
+            store.put("change", "example", {"scope": scope.version, "thread": THREAD, "channel": HISTORY,
+                                            "history_scope": scope.change_history.version, "approval": valid})
+            wrapper = {"type": "event_callback", "team_id": scope.slack["team_id"], "api_app_id": scope.slack["app_id"]}
+            event = {"type": "message", "user": self.owner, "channel": HISTORY, "thread_ts": THREAD,
+                     "ts": "1795801000.000002", "text": "승인 example " + "a" * 24}
+            with patch.object(worker, "run_change") as run:
+                for index, override in enumerate(({"user": "UOTHER"}, {"channel": self.legacy},
+                                                  {"text": "회의록 등록"}, {"bot_id": "BBUILDER"})):
+                    worker.intake({**wrapper, "event_id": f"EvIgnore{index}", "event": {**event, **override}})
+                self.assertFalse(receipts.post_next())
+                incoming = {**wrapper, "event_id": "EvCommand", "event": event}
+                worker.intake(incoming)
+                worker.intake(incoming)
+                client.chat_postMessage.return_value = {"ts": "1795801000.000003"}
+                self.assertTrue(receipts.post_next())
+                self.assertFalse(receipts.post_next())
+                posted = client.chat_postMessage.call_args.kwargs
+                self.assertEqual((posted["channel"], posted["thread_ts"]), (HISTORY, THREAD))
+                self.assertIn("승인 코드", posted["text"])
+                self.assertNotIn("a" * 24, posted["text"])
+                while worker.process():
+                    pass
+                run.assert_not_called()
+                retry = {**event, "ts": "1795801000.000004", "text": "재시도 example"}
+                worker.intake({**wrapper, "event_id": "EvRetry", "event": retry})
+                members.append("UOTHER")
+                self.assertTrue(receipts.post_next())
+                client.chat_postMessage.assert_called_once()
+
+    def test_meeting_acknowledges_an_open_decision_and_excludes_notices_from_minutes(self):
+        self.data["records"]["legacy_channel_retired"] = False
+        scope = Scope.read(self.data)
+        slack = Mock(channel=self.legacy, user="USELF", bot="BSELF")
+        state = {"scope": scope.version, "questions": {}, "decisions": {}}
+        wrapper = {"type": "event_callback", "team_id": scope.slack["team_id"], "api_app_id": scope.slack["app_id"]}
+        event = {"type": "message", "user": self.owner, "channel": self.legacy, "thread_ts": THREAD,
+                 "ts": "1795801000.000002", "text": "이번 주에 하겠습니다."}
+        with TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state.sqlite3")
+            worker = Worker(scope, store, slack, Mock(), Mock(), Mock(), Mock())
+            receipts = SlackReceipts(folder, slack.client, scope.slack)
+            worker.bind_receipts(receipts)
+            store.put("meeting", THREAD, state)
+            worker.intake({**wrapper, "event_id": "EvComment", "event": event})
+            self.assertFalse(receipts.post_next())
+            state["questions"]["q1"] = {"ts": "1795801000.000003", "question": "이번 주에 진행할까요?"}
+            store.put("meeting", THREAD, state)
+            answer = {**event, "ts": "1795801000.000004"}
+            worker.intake({**wrapper, "event_id": "EvAnswer", "event": answer})
+            slack.client.chat_postMessage.return_value = {"ts": "1795801000.000005"}
+            self.assertTrue(receipts.post_next())
+            self.assertIn("결정 질문", slack.client.chat_postMessage.call_args.kwargs["text"])
+            worker.model.decision.assert_not_called()
+            slack.thread.return_value = [answer, {"ts": "1795801000.000006", "text": "요청을 확인했습니다.",
+                                                  "bot_id": "BEXAMPLE", "metadata": {"event_type": RECEIPT_EVENT}}]
+            self.assertEqual([row["text"] for row in worker.meetings.read(THREAD)], [answer["text"]])
