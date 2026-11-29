@@ -22,7 +22,8 @@ from .meeting_protocol import (
     BOT_EVENTS, CHANNEL, KEY, QUESTION, RECORD_REPLY, RECORD_REQUEST, ROLE_REPLY, ROLE_REQUEST,
     TS, MEETING_START, PROJECT_START, ROSTER_REQUEST, ROSTER_STATUS, ROSTER_APPROVAL_HELP,
     MeetingInput, agenda_spec, fields, is_text, metadata, notion_url, options_for, permalink,
-    kickoff_control, kickoff_decision_command, lead_control_text, owner_role_briefs, pre_read_spec, project_proposal, project_tasks, PROJECT_WORK_ROLES,
+    feedback_targets, kickoff_control, kickoff_decision_command, lead_control_text, owner_role_briefs,
+    pre_read_spec, project_proposal, project_tasks, revision_requested, PROJECT_WORK_ROLES,
     role_result, roster_action,
 )
 from .meeting_store import MeetingStore
@@ -47,6 +48,27 @@ def matches(pattern, value):
 def bot_app(event):
     profile = event.get("bot_profile")
     return event.get("app_id") or (profile.get("app_id") if isinstance(profile, dict) else None)
+
+
+def operator_primary_pdf(reference):
+    from Agent.Common.project_sources import MAX_BYTES, ROOT, _local
+    path = _local(reference, ROOT)
+    if (not Path(reference).is_absolute() or path.suffix.lower() != ".pdf"
+            or path.relative_to(ROOT).parts[0].casefold() != "project" or not path.is_file()
+            or not 0 < path.stat().st_size <= MAX_BYTES):
+        raise MeetingInput("주자료는 Project 폴더 안에서 직접 지정한 PDF 파일이어야 합니다.")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES or not data.startswith(b"%PDF-"):
+        raise MeetingInput("주자료 파일의 PDF 형식과 크기를 확인해 주세요.")
+    return {"primary_source_ref": str(path), "primary_source_sha256": sha256(data).hexdigest(),
+            "source_authority": "operator_amendment"}
+
+
+def decision_basis(meeting):
+    keys = ("project", "source_refs", "draft_folder", "paper_results", "results")
+    values = json.dumps([meeting.get(key) for key in keys], sort_keys=True, ensure_ascii=False)
+    return sha256(values.encode()).hexdigest()
 
 
 class Meetings:
@@ -94,7 +116,7 @@ class Meetings:
             thread = event.get("thread_ts", ts)
         else:
             return False
-        if event.get("hidden") or not all((matches(CHANNEL, channel), matches(TS, ts), matches(TS, thread))):
+        if event.get("hidden") or event.get("edited") or not all((matches(CHANNEL, channel), matches(TS, ts), matches(TS, thread))):
             return False
         row = {k: event[k] for k in ("bot_id", "app_id", "bot_profile", "user", "text", "metadata") if k in event}
         row.update(channel=channel, ts=ts, thread_ts=thread, via_metadata=via_metadata, kind=kind)
@@ -189,6 +211,8 @@ class Meetings:
             return "현재까지 받은 역할별 의견을 모아 회의 결과를 검토하겠습니다."
         if text.startswith("회의 발신 미게시 확인 "):
             return "지정하신 회의 메시지의 발신 기록과 재전송 조건을 확인하겠습니다."
+        if row[0] == "decision" and revision_requested(text):
+            return "수정할 자료와 담당자를 확인해 같은 스레드에 인계하겠습니다."
         if row[0] == "decision" or re.fullmatch(rf"(결정|보류|수정|재개)\s+({KEY})(?:\s+(.+))?", text, re.DOTALL):
             return "이 회의의 결정 질문과 보내주신 답을 대조하겠습니다."
         return None
@@ -504,6 +528,8 @@ class Meetings:
                 return True
         with self.state.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM lead_events WHERE event_id=? AND handled=0", (record["event_id"],)).fetchone():
+                return True
             if event:
                 event["receipt"] = record["event_id"]
                 try:
@@ -680,6 +706,60 @@ class Meetings:
         if event["ts"] != thread:
             self.user_reply(db, project, meeting, event, text, original)
 
+    def resume_project_decision(self, channel, thread, owner_ts, *, primary_source_ref=None):
+        """Reconcile one previously received, unedited owner adoption. Never replay feedback."""
+        if not matches(CHANNEL, channel) or not matches(TS, thread) or not matches(TS, owner_ts) or owner_ts <= thread:
+            return False
+        owner = self.scope["user_id"]
+        if not self.delivery_scope({"channel": channel}, None, user=owner):
+            return False
+        messages = self.lookup_thread(channel, thread)
+        source = next((m for m in messages if m.get("ts") == owner_ts and m.get("thread_ts") == thread), None)
+        if (not source or source.get("user") != owner or any(source.get(k) for k in
+                ("bot_id", "bot_profile", "app_id", "edited", "hidden")) or source.get("subtype") not in (None, "thread_broadcast")
+                or not isinstance(source.get("text"), str)):
+            return False
+        if any(m.get("ts", "") > owner_ts and m.get("user") == owner
+               and not (m.get("bot_id") or m.get("app_id")) for m in messages):
+            return False
+        with self.state.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT body FROM lead_meetings WHERE channel=? AND thread=?", (channel, thread)).fetchone()
+            received = db.execute("SELECT event_id FROM lead_events WHERE channel=? AND ts=? AND actor=? AND handled=1",
+                                  (channel, owner_ts, owner)).fetchone()
+            link = db.execute("SELECT * FROM lead_projects WHERE channel=? AND team=? AND phase='ready'",
+                              (channel, self.scope["team_id"])).fetchone()
+            if not row or not received or not link:
+                return False
+            meeting, project = json.loads(row["body"]), self.state.unpack(link)
+            question = meeting.get("question") or {}
+            if (meeting.get("project_work") != 1 or meeting["stage"] != "decision" or not question
+                    or project["body"]["owner"] != owner or owner not in project["body"]["active_users"]):
+                return False
+            if "basis" in question and decision_basis(meeting) != question["basis"]:
+                return False
+            pending = db.execute("SELECT slack_ts,metadata FROM lead_outbox WHERE channel=? AND thread=? AND delivery=? AND state='sent'",
+                                 (channel, thread, question["delivery"])).fetchone()
+            if not pending or not pending["slack_ts"] or pending["slack_ts"] >= owner_ts:
+                return False
+            posted_question = next((m for m in messages if m.get("ts") == pending["slack_ts"]), None)
+            if (not posted_question or posted_question.get("bot_id") != self.scope["bot_id"] or posted_question.get("edited")
+                    or posted_question.get("thread_ts") != thread or posted_question.get("metadata") != json.loads(pending["metadata"])):
+                return False
+            original = source["text"].strip()
+            text = lead_control_text(original, self.scope["bot_user_id"])
+            key = next((k for k, value in meeting["options"].items() if value == "검토 결과를 채택"), None)
+            if not key or kickoff_decision_command(text, question["id"], meeting["options"]) != f"결정 {question['id']} {key}":
+                return False
+            event = dict(channel=channel, thread_ts=thread, ts=owner_ts, user=owner, text=original,
+                         receipt=received["event_id"])
+            if primary_source_ref is not None:
+                if not meeting.get("draft_folder") or not meeting["results"].get("Application_Writer", {}).get("document_url"):
+                    raise MeetingInput("새 주자료를 적용할 기존 작성 담당과 검토본을 확인해 주세요.")
+                event["source_amendment"] = operator_primary_pdf(primary_source_ref)
+            self.user_reply(db, project, meeting, event, text, original)
+            return True
+
     def resume_kickoff(self, channel, thread, *, recover_owner_sources=False):
         """Start a confirmed, already delivered kickoff in its original thread, at most once."""
         if not matches(CHANNEL, channel) or not matches(TS, thread):
@@ -824,6 +904,78 @@ class Meetings:
             text = f"[업무 배정] {role}\n{task['question']}\n결과물 · {task['expected']}"
         self.queue(db, request_id, meeting["channel"], meeting["thread"], text, ROLE_REQUEST, payload)
 
+    def queue_work_action(self, db, project, meeting, event, role, action):
+        """Preserve the first-round evidence and bind follow-up work to its own Slack reply."""
+        identity = self.participant(project, role, project_work=True)
+        if not identity or role not in meeting["tasks"]:
+            return False
+        basis = "|".join((meeting["id"], event["ts"], role, action))
+        key = "R-" + sha256(basis.encode()).hexdigest()[:32]
+        actions = meeting.setdefault("work_actions", {})
+        if key in actions:
+            return True
+        original = event["text"].strip()
+        question_id = meeting["question"]["id"]
+        actions[key] = dict(role=role, action=action, owner_ts=event["ts"], instruction=original,
+                            state="queued", question_id=question_id, source_refs=list(meeting["source_refs"]),
+                            draft_folder=meeting.get("draft_folder"), paper_url=meeting["paper_results"][role]["paper_url"])
+        if action == "continue_draft":
+            actions[key]["document_url"] = meeting["results"][role]["document_url"]
+            if amendment := event.get("source_amendment"):
+                actions[key].update(amendment)
+                refs = list(dict.fromkeys([*meeting["source_refs"], amendment["primary_source_ref"]]))
+                meeting["source_refs"] = refs
+                actions[key]["source_refs"] = refs
+        label = "기존 역할 문서 수정" if action == "revise_paper" else "기존 Google Docs 검토본 갱신"
+        task = meeting["tasks"][role]
+        payload = dict(project_id=meeting["project"], agenda_id=meeting["id"], request_id=key,
+                       thread_ts=meeting["thread"], role=role, sender_role="Project_Lead",
+                       agenda_url=permalink(meeting["channel"], meeting["thread"]),
+                       recipient_app_id=identity["app_id"], question=label, sources=task["sources"],
+                       constraints=task["constraints"], expected=label + " 후 검증된 변경 요약과 원래 문서 링크",
+                       depends_on=task["depends"], round=2, project_work=1, paper_workflow=1,
+                       project_name=meeting["project_name"], agenda_title=meeting["title"],
+                       work_action=action, owner_ts=event["ts"])
+        self.queue(db, key, meeting["channel"], meeting["thread"],
+                   f"[업무 배정] {role}\n{label}\n" + title_link("사용자 요청", permalink(meeting["channel"], event["ts"])),
+                   ROLE_REQUEST, payload)
+        return True
+
+    def work_action_reply(self, db, meeting, event, data):
+        key = data.get("request_id")
+        item = meeting.get("work_actions", {}).get(key) if isinstance(key, str) else None
+        if (not item or item["state"] not in {"queued", "proof_pending"} or item["role"] != data["role"]
+                or item["action"] != data.get("work_action") or item["owner_ts"] != data.get("owner_ts")):
+            return
+        call = db.execute("SELECT state,slack_ts FROM lead_outbox WHERE delivery=?", (key,)).fetchone()
+        if call and call["state"] in {"sending", "unknown"}:
+            raise AwaitingDelivery()
+        if not call or call["state"] != "sent" or not call["slack_ts"] or event["ts"] <= call["slack_ts"]:
+            return
+        if data.get("work_status") == "blocked":
+            item["state"] = "blocked"
+        elif data.get("work_status") == "ready" and role_result(data):
+            if item["action"] == "continue_draft":
+                from Agent.Common.project_draft import verified_draft_revision
+                proof = verified_draft_revision(self.writer_runtime, meeting["id"] + ":Application_Writer",
+                                                meeting["draft_folder"], key)
+                valid = (proof and proof["url"] == data.get("draft_url")
+                         and proof["url"] == meeting["results"]["Application_Writer"].get("document_url")
+                         and proof["revision"] == data.get("draft_revision"))
+            else:
+                original_url = meeting["paper_results"][item["role"]]["paper_url"]
+                receipt = self.documents and self.documents.receipt(self.documents.identifier(
+                    self.scope["team_id"], meeting["channel"], meeting["thread"], call["slack_ts"], item["role"]))
+                valid = receipt and receipt["state"] == "saved" and receipt["url"] == original_url == data.get("paper_url")
+            item["state"] = "answered" if valid else "proof_pending"
+            if not valid:
+                self.queue(db, key + "-proof", meeting["channel"], meeting["thread"],
+                           f"{item['role']}의 후속 회신을 받았습니다. 기존 문서의 변경 증빙을 확인 중입니다.")
+        else:
+            return
+        item["reply_ts"] = event["ts"]
+        self.save(db, meeting)
+
     def advance(self, db, project, meeting):
         if meeting["stage"] not in {"roles", "followup"}:
             return
@@ -910,6 +1062,9 @@ class Meetings:
                                                        "thread_ts": meeting["thread"]}.items())):
             return
         if kind == ROLE_REPLY:
+            if work and "work_action" in payload:
+                self.work_action_reply(db, meeting, event, payload)
+                return
             if meeting["stage"] not in {"roles", "followup"}:
                 return
             request = meeting["requests"].get(role)
@@ -1029,7 +1184,7 @@ class Meetings:
                 self.queue(db, pending["delivery"], meeting["channel"], meeting["thread"], pending["text"],
                            QUESTION, pending["payload"])
                 meeting["question"] = {"id": pending["payload"]["id"], "delivery": pending["delivery"],
-                                       "text": pending["payload"]["question"]}
+                                       "text": pending["payload"]["question"], "basis": decision_basis(meeting)}
                 meeting.pop("work_question")
                 meeting["stage"] = "decision"
                 self.save(db, meeting)
@@ -1140,8 +1295,9 @@ class Meetings:
             if recommendation in meeting["options"] and not missing and items:
                 prompt.append("권고 · " + meeting["options"][recommendation])
             prompt.extend(f"{key} · {value}" for key, value in meeting["options"].items())
-            prompt.append("의견은 자유롭게 말씀해 주세요. 결정하셨다면 ‘검토 결과를 채택할게’ 또는 "
-                          "‘확정: …’처럼 확정할 내용을 남겨 주세요.")
+            prompt.append("수정할 자료와 원하는 변경을 말씀하시면 담당자에게 넘기겠습니다. "
+                          "검토 결과를 채택하시면 회의록에 기록합니다."
+                          + (" 작성 담당은 같은 Google Docs 검토본에서 이어갑니다." if draft else ""))
             meeting["work_question"] = {
                 "summary": summary, "delivery": delivery, "text": "\n".join(prompt),
                 "payload": {"schema": "records.meeting.question/v1", "id": identifier, "question": question,
@@ -1250,12 +1406,30 @@ class Meetings:
             self.save(db, meeting)
             return
         if meeting.get("project_work") and meeting["stage"] == "decision":
-            if event["user"] != project["body"]["owner"]:
+            if event["user"] != project["body"]["owner"] or event["user"] != self.scope["user_id"]:
                 return
             text = kickoff_decision_command(text, meeting["question"]["id"], meeting["options"])
         command = re.fullmatch(rf"(결정|보류|수정|재개)\s+({KEY})(?:\s+(.+))?", text, re.DOTALL)
         if not command:
-            if meeting["stage"] == "decision" and not meeting.get("project_work"):
+            if meeting["stage"] == "decision" and meeting.get("project_work"):
+                question = db.execute("SELECT state,slack_ts FROM lead_outbox WHERE delivery=?",
+                                      (meeting["question"]["delivery"],)).fetchone()
+                if not question or question["state"] != "sent" or not question["slack_ts"] or question["slack_ts"] >= event["ts"]:
+                    return
+                targets = feedback_targets(text, meeting)
+                assigned = [role for role, action in targets if self.queue_work_action(db, project, meeting, event, role, action)]
+                if assigned:
+                    self.save(db, meeting)
+                    missing = [role for role, _ in targets if role not in assigned]
+                    self.notice(db, event, "수정 요청을 접수했습니다. 담당 · " + ", ".join(dict.fromkeys(assigned))
+                                + ("\n연동 대기 · " + ", ".join(missing) if missing else "")
+                                + "\n기존 결정 질문은 열어 두겠습니다.")
+                elif targets:
+                    self.notice(db, event, "수정할 자료는 확인했습니다. 해당 문서 담당자의 프로젝트 연결을 확인해야 합니다.")
+                else:
+                    self.notice(db, event, "어떤 자료의 어느 부분을 바꿀까요? 검토 의견을 더 주셔도 됩니다. "
+                                "현재 결정 질문은 열려 있습니다.")
+            elif meeting["stage"] == "decision":
                 identifier = meeting["question"]["id"]
                 self.notice(db, event, f"결정 범위를 확인해 주세요. 결정 {identifier} <선택지 문자> "
                             f"또는 보류 {identifier} 로 알려 주세요.")
@@ -1322,6 +1496,11 @@ class Meetings:
         meeting["stage"] = item["status"]
         if action == "결정":
             self.record_handoff(db, project, meeting, item)
+            if (meeting.get("project_work") and confirmed == "검토 결과를 채택"
+                    and meeting.get("draft_folder") and meeting["results"].get("Application_Writer", {}).get("document_url")):
+                if not self.queue_work_action(db, project, meeting, event, "Application_Writer", "continue_draft"):
+                    self.queue(db, meeting["id"] + f"-writer-wait-{version}", meeting["channel"], meeting["thread"],
+                               "검토 자료 채택을 기록했습니다. 기존 검토본 작성은 Application_Writer의 프로젝트 연결을 기다립니다.")
         self.notice(db, event, f"{'확정 결정 기록' if action == '결정' else '보류 기록'} · v{version}\n"
                     f"{confirmed}\n사용자 원문 · {source}"
                     + (f"\n회의록 인계 · {meeting['record']['status']}" if action == "결정" else ""))
