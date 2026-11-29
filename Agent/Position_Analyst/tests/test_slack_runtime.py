@@ -172,8 +172,16 @@ class SlackFlowTests(unittest.TestCase):
         self.assertTrue(self.service.receive(event(ts=FOLLOWUP, thread=ROOT, text="지금 어디까지 됐어?")))
         self.service.status_next()
         self.drain()
-        self.assertIn("Codex 포지션 분석 중", self.slack.posts[0]["text"])
-        self.assertRegex(self.slack.posts[0]["text"], r"\d{4}-\d{2}-\d{2} \d\d:\d\d:\d\d KST")
+        self.assertIn("최근 처리 단계를 조회", self.slack.posts[0]["text"])
+        self.assertIn("Codex 포지션 분석 중", self.slack.posts[1]["text"])
+        self.assertRegex(self.slack.posts[1]["text"], r"\d{4}-\d{2}-\d{2} \d\d:\d\d:\d\d KST")
+        self.assertIn("공고의 요구사항", self.slack.posts[2]["text"])
+        for post, ts in ((self.slack.posts[0], FOLLOWUP), (self.slack.posts[2], ROOT)):
+            link = f"https://app.slack.com/archives/C123/p{ts.replace('.', '')}"
+            if ts != ROOT:
+                link += f"?thread_ts={ROOT}&cid=C123"
+            self.assertTrue(post["text"].startswith(f"[접수] <{link}|요청을 확인했습니다.> "))
+            self.assertEqual(post["thread_ts"], ROOT)
         self.model.analyze.assert_not_called()
 
     def test_restart_requeues_analysis_and_keeps_ack_single(self):

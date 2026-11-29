@@ -10,6 +10,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from Agent.Common.slack_receipts import receipt_text
 from Agent.Common.slack_reply import slack_reply, title_link, valid_url
 from Agent.Common.slack_settings import read_slack_settings
 
@@ -80,7 +81,8 @@ def incoming(payload, scope):
     if (payload.get("type") != "event_callback" or payload.get("team_id") != scope["team_id"]
             or payload.get("api_app_id") != scope["app_id"] or event.get("type") != "message"
             or event.get("subtype") not in (None, "file_share") or event.get("hidden")
-            or event.get("bot_id") or event.get("app_id") or event.get("channel") != scope["channel_id"]
+            or event.get("bot_id") or event.get("app_id") or event.get("bot_profile")
+            or event.get("channel") != scope["channel_id"]
             or event.get("user") != scope["user_id"] or event.get("user") == scope["bot_user_id"]):
         return None
     ts = event.get("ts") or ""
@@ -131,6 +133,8 @@ def unlink_model_request(match):
 
 
 class Service:
+    analysis_receipt = "공고의 요구사항과 제공하신 경험을 대조해 준비 방향을 정리하겠습니다."
+
     def __init__(self, store, client, token, scope, analyst):
         self.store = store
         self.client = client
@@ -139,7 +143,12 @@ class Service:
         self.analyst = analyst
 
     def receive(self, payload):
-        if (event := incoming(payload, self.scope)) and self.store.accept(event):
+        if not (event := incoming(payload, self.scope)):
+            return False
+        action = ("이 스레드에 기록된 최근 처리 단계를 조회하겠습니다."
+                  if event["kind"] == "status" else self.analysis_receipt)
+        receipt = receipt_text(event["channel"], event["ts"], event["thread"], action)
+        if self.store.accept(event, receipt=receipt):
             LOG.info("Slack 요청 접수 (%s, %s)", event["thread"], event["kind"])
             return True
         return False
@@ -245,12 +254,14 @@ def socket_client(client, app_token, scope):
 
 def serve(runtime, service, app_token, *, role="Position_Analyst", meeting_receiver=None, executable=None):
     from Agent.Common.mention_meeting import MentionMeeting
+    from Agent.Common.slack_receipts import SlackReceipts
     from Agent.Common.workspace_tools import WorkspaceTools
     from slack_sdk.socket_mode.response import SocketModeResponse
 
     service.store.recover()
-    workspace = WorkspaceTools(role, runtime, service.client, service.scope)
-    mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable)
+    receipts = SlackReceipts(runtime, service.client, service.scope)
+    workspace = WorkspaceTools(role, runtime, service.client, service.scope, receipts=receipts)
+    mentions = MentionMeeting(role, runtime, service.client, service.scope, executable=executable, receipts=receipts)
     socket, hello, valid_socket = socket_client(service.client, app_token, service.scope)
     signal = threading.Event()
     shutdown = threading.Event()
@@ -279,6 +290,7 @@ def serve(runtime, service, app_token, *, role="Position_Analyst", meeting_recei
     socket.socket_mode_request_listeners.append(receive)
     analyst_thread = threading.Thread(target=analyze, name="position-analysis", daemon=True)
     try:
+        receipts.start()
         socket.connect()
         if not hello.wait(8) or not valid_socket.is_set():
             raise ValueError("Socket Mode 응답의 App ID가 설정과 일치하는지 확인하세요.")
@@ -297,6 +309,7 @@ def serve(runtime, service, app_token, *, role="Position_Analyst", meeting_recei
         shutdown.set()
         signal.set()
         socket.close()
+        receipts.close()
         if analyst_thread.is_alive():
             LOG.info("진행 중인 Codex 분석 저장 대기")
             analyst_thread.join()
