@@ -100,8 +100,9 @@ def launch_discovery():
 
 
 class ReleaseQueue:
-    def __init__(self, path):
+    def __init__(self, path, *, receipts=None):
         self.path = Path(path)
+        self.receipts = receipts
         with closing(self.connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS releases (
                 event_id TEXT PRIMARY KEY, pr INTEGER NOT NULL, team TEXT NOT NULL, app TEXT NOT NULL,
@@ -130,6 +131,12 @@ class ReleaseQueue:
             if not reserved.rowcount:
                 return True  # A repeat cannot replace the owner's first snapshot.
         event_id, number = row[:2]
+        if self.receipts:
+            try:
+                self.receipts.enqueue(payload, f"PR #{number}의 현재 버전과 운영 반영 조건을 확인하겠습니다.")
+            except sqlite3.Error as error:
+                # Capture the requested Git snapshot even if local receipt storage is busy.
+                LOG.warning("운영 반영 접수 안내 저장 실패 (%s, %s)", event_id, type(error).__name__)
         try:
             info = ReleaseGit(ROOT).inspect(number)
             if not info["merged"]:
@@ -371,4 +378,6 @@ class ReleaseQueue:
         if re.fullmatch(TS, str(ts)):
             with closing(self.connect()) as db, db:
                 db.execute("UPDATE releases SET state='sent',posted=? WHERE event_id=?", (ts, row["event_id"]))
+            if self.receipts and row["event_id"].startswith("Ev"):
+                self.receipts.finish(row["channel"], row["ts"])
         return True

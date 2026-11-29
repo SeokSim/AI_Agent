@@ -685,6 +685,24 @@ class TestMeetings(unittest.TestCase):
             state = db.execute("SELECT state,error FROM lead_outbox WHERE thread=?", (thread,)).fetchone()
         self.assertEqual(tuple(state), ("rejected", "membership_changed"))
 
+    def test_formal_receipt_is_only_for_meeting_action_and_current_members(self):
+        from Agent.Common.slack_receipts import SlackReceipts
+
+        _, channel = self.provision(extra="\n사용자: UEXTRA")
+        receipts = self.service.receipts = SlackReceipts(self.path.parent, self.slack, SCOPE)
+        receipts.register_guard("lead_meeting", self.flow.receipt_scope)
+        self.dispatch(channel, "일반 채널 대화", user="UEXTRA")
+        self.assertFalse(receipts.post_next())
+        root = self.dispatch(channel, "회의 참가자 검증\n목표: 가상\n결정: 범위", user="UEXTRA")
+        self.assertTrue(receipts.post_next())
+        self.assertIn("안건을 정리", self.slack.posts[-1]["text"])
+        self.assertEqual(self.slack.posts[-1]["thread_ts"], root["event"]["ts"])
+        self.dispatch(channel, "회의 권한 검증\n목표: 가상\n결정: 범위", user="UEXTRA")
+        self.slack.members[channel].add("UOTHER")
+        count = len(self.slack.posts)
+        self.assertTrue(receipts.post_next())
+        self.assertEqual(len(self.slack.posts), count)
+
     def test_approved_users_do_not_bypass_role_identity(self):
         _, channel = self.provision(extra="\n사용자: UEXTRA,UCOACH")
         scope = self.flow.state.project_for(channel)["body"]

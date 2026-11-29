@@ -22,6 +22,20 @@ def envelope(seq=1, text=TEXT, **attrs):
 
 
 class QueueTests(unittest.TestCase):
+    def test_user_release_receipt_precedes_git_read_and_is_not_repeated(self):
+        receipts = Mock()
+        queue = ReleaseQueue(self.path, receipts=receipts)
+        def inspect(_):
+            receipts.enqueue.assert_called_once()
+            return self.inspect.return_value
+
+        self.inspect.side_effect = inspect
+        payload = envelope()
+        self.assertTrue(queue.accept(payload, SCOPE))
+        self.assertTrue(queue.accept(payload, SCOPE))
+        self.assertIn("PR #5", receipts.enqueue.call_args.args[1])
+        receipts.enqueue.assert_called_once()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
