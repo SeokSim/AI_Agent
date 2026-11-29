@@ -185,6 +185,35 @@ class KickoffWorkTests(unittest.TestCase):
             self.assertEqual(action["source_authority"], "operator_amendment")
             self.assertEqual(action["source_refs"], [self.folder, str(pdf)])
 
+    def test_recovery_checks_pages_before_and_after_the_owner_reply(self):
+        case = self.case
+        channel = "CNEW1"
+        root = self.decision_with_draft()
+        question = case.posts(QUESTION, root)[0]
+        answer = case.dispatch(channel, "이 자료로 결정하고 작성해줘", root)["event"]
+        with patch.object(case.flow, "user_reply"):
+            case.run_pending()
+        later = case.payload(channel, "잠시 보류할게", root)["event"]
+        pages = {None: [question], "second": [answer], "last": [later]}
+        cursors = {None: "second", "second": "last", "last": ""}
+
+        def replies(**kwargs):
+            self.assertEqual((kwargs["channel"], kwargs["ts"]), (channel, root))
+            cursor = kwargs["cursor"]
+            return {"messages": pages[cursor], "response_metadata": {"next_cursor": cursors[cursor]}}
+
+        with patch.object(self.client, "conversations_replies", side_effect=replies) as api:
+            self.assertFalse(case.flow.resume_project_decision(channel, root, answer["ts"]))
+            self.assertEqual(api.call_count, 3)
+            self.assertEqual(case.meeting(root)["decision_log"], [])
+            pages["last"] = []
+            self.assertTrue(case.flow.resume_project_decision(channel, root, answer["ts"]))
+            self.assertEqual(api.call_count, 6)
+            self.assertFalse(case.flow.resume_project_decision(channel, root, answer["ts"]))
+        saved = case.meeting(root)
+        self.assertEqual(len(saved["decision_log"]), 1)
+        self.assertEqual(len(saved["work_actions"]), 1)
+
     def test_missing_static_config_starts_one_request_then_waits_for_verified_dependency(self):
         case = self.case
         _, root = self.kickoff()
