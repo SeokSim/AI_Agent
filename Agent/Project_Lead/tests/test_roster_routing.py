@@ -39,7 +39,7 @@ class RosterRoutingTests(unittest.TestCase):
         case.run_pending()
         self.assertEqual(case.slack.created, 1)
         self.assertEqual(case.slack.members["CNEW1"], {"UOWNER", "ULEAD", "UPOS", "UWRITER", "URECORD"})
-        self.assertEqual(sum(p["channel"] == "CNEW1" for p in case.slack.posts), 1)
+        self.assertEqual(sum(p["channel"] == "CNEW1" and p["thread_ts"] is None for p in case.slack.posts), 1)
         self.assertIn("초대가 완료", case.slack.posts[-1]["text"])
 
     def test_same_title_needs_published_proposal_before_owner_reply(self):
@@ -81,7 +81,7 @@ class RosterRoutingTests(unittest.TestCase):
                 case.model.propose_roster.assert_called_once()
                 self.assertEqual(case.slack.created, 1)
                 self.assertEqual(len(case.slack.invites), len(set(case.slack.invites)))
-                self.assertEqual(sum(p["channel"] == "CNEW1" for p in case.slack.posts), 1)
+                self.assertEqual(sum(p["channel"] == "CNEW1" and p["thread_ts"] is None for p in case.slack.posts), 1)
                 self.assertIn("초대가 완료", case.slack.posts[-1]["text"])
                 self.assertNotEqual(roster_action(reply + ". 단, 명단은 수정해야 해"), "approve")
 

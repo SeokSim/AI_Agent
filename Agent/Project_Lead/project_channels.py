@@ -84,9 +84,10 @@ class ProjectChannels:
     @staticmethod
     def open_conversation(db, project, channel, body, approval):
         text = (f"{body['title']} 회의\n목표 · {body['goal']}\n이번 범위 · {body['bounds']}\n"
-                f"{body['opening']}\n다음 단계 : 이 스레드에서 첫 질문을 맡길 역할을 @멘션하면 그 역할이 답합니다.")
+                f"{body['opening']}\n다음 단계 : 승인된 업무를 이 스레드에서 담당자에게 전달하겠습니다.")
         MeetingStore.queue(db, f"kickoff-{approval}", channel, "", text, "lead_project_conversation_v1",
-                           {"project_id": project, "approval_ts": approval[2:-6] + "." + approval[-6:]})
+                           {"project_id": project, "approval_ts": approval[2:-6] + "." + approval[-6:],
+                            "start_work": 1})
 
     def save(self, project, phase, body, channel=None, notice=None):
         with self.store.db() as db:

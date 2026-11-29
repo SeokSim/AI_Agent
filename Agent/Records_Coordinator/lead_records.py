@@ -9,7 +9,9 @@ import sqlite3
 
 from Agent.Common.display_numbers import AGENDA_KINDS, DisplayNumbers
 from Agent.Common.slack_reply import title_link
-from Agent.Project_Lead.meeting_protocol import ROLE_REPLY, ROLE_REQUEST, MeetingInput, pre_read_spec, role_result
+from Agent.Project_Lead.meeting_protocol import (
+    ROLE_REPLY, ROLE_REQUEST, MeetingInput, kickoff_decision_command, lead_control_text, pre_read_spec, role_result,
+)
 
 from .contracts import IDENTIFIER, QUESTION, TS, Review, Sender, Uncertain, digest, fits, line
 from .lead_approvals import ApprovedProject
@@ -178,13 +180,24 @@ class LeadRecords:
                 or not isinstance(question_text, str) or question_data["question"] not in question_text):
             raise Review("Project_Lead가 발행한 결정 질문의 원문을 확인해 주세요.")
         user = self.scope.slack["user_id"]
+        lead_root = (self.approvals and self.trusted(root, binding)
+                     and metadata(root)[0] == "lead_project_conversation_v1" and root.get("thread_ts") in (None, thread))
         if any(item.get("user") != user or item.get("bot_id") or slack_app(item) or item.get("edited")
-               or item.get("hidden") or item.get("subtype") in {"bot_message", "message_changed"} for item in (root, decision)):
+               or item.get("hidden") or item.get("subtype") in {"bot_message", "message_changed"}
+               for item in ((decision,) if lead_root else (root, decision))):
             raise Review("지정 사용자의 안건과 결정 원문을 확인해 주세요.")
         if decision.get("thread_ts") != thread or not isinstance(decision.get("text"), str):
             raise Review("결정 메시지가 안건과 같은 스레드에 있어야 합니다.")
         pattern = rf"결정\s+{re.escape(data['question_id'])}\s+(.+)"
-        answer = re.fullmatch(pattern, unescape(decision["text"]).strip(), re.DOTALL)
+        owner_text = decision["text"].strip()
+        decision_text = unescape(owner_text)
+        if lead_root:
+            title = self.approvals.kickoff_title(data, root["metadata"], owner_text)
+            if not line(title, 140):
+                raise Review("착수 스레드와 사용자의 확정 답변을 승인된 원본에 연결할 수 없습니다.")
+            decision_text = kickoff_decision_command(lead_control_text(decision_text, binding["lead_user_id"]),
+                                                    data["question_id"], dict(question_options(question)))
+        answer = re.fullmatch(pattern, decision_text, re.DOTALL)
         if not answer:
             raise Review("지정 사용자가 직접 확정한 Slack 답변을 확인해 주세요.")
         choice = answer.group(1)
@@ -195,10 +208,11 @@ class LeadRecords:
             confirmed = matching[0] if len(matching) == 1 else None
         if not confirmed or confirmed != unescape(data["decision_text"]).strip():
             raise Review("인계의 확정 내용과 Slack 사용자 답변이 다릅니다.")
-        root_text = root.get("text")
-        if not isinstance(root_text, str) or not root_text.startswith("회의 "):
-            raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
-        title = unescape(root_text.split("\n", 1)[0]).removeprefix("회의 ").strip()
+        if not lead_root:
+            root_text = root.get("text")
+            if not isinstance(root_text, str) or not root_text.startswith("회의 "):
+                raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
+            title = unescape(root_text.split("\n", 1)[0]).removeprefix("회의 ").strip()
         if not line(title, 140):
             raise Review("Slack 원문에서 회의 제목을 확인해 주세요.")
         notes, requests, initial_requests, private_turns = [], {}, {}, set()

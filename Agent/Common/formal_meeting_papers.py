@@ -27,12 +27,14 @@ def opinion_document(data, fields):
                      f"\n\n근거\n{source}\n{fields['evidence']}")}
 
 
-def unversioned_paper(role, data, channel, work, executable, generate):
+def unversioned_paper(role, data, channel, work, executable, generate, *, project_sources=None, owner_brief=""):
     root = permalink(channel, data["thread_ts"])
     task = "\n".join(str(data.get(k, "")) for k in
                      ("agenda_title", "question", "sources", "constraints", "expected"))
+    if project_sources is not None and owner_brief:
+        task += "\n사용자가 이 역할에 지정한 작업\n" + owner_brief
     sources = [{"name": "Project_Lead", "url": root, "text": task}]
-    urls = dict.fromkeys(re.findall(r"https?://[^\s<>|)]+", task))
+    urls = dict.fromkeys(re.findall(r"https?://[^\s<>|)]+", task)) if project_sources is None else {}
     if len(urls) > 5:
         raise MissingMaterial("이번 판단에 사용할 원문을 다섯 개 이하로 지정해 주세요.")
     for url in urls:
@@ -43,11 +45,17 @@ def unversioned_paper(role, data, channel, work, executable, generate):
         except MeetingInput:
             raise MissingMaterial("지정된 외부 원문을 확인하려면 읽을 수 있는 자료나 발췌가 필요합니다.") from None
         sources.append(read_notion_material(spec["page_id"], url, work, executable))
+    if project_sources is not None:
+        sources = project_sources
     findings = {}
     def review(author, guide, context, spec):
         guide += (" 이견은 disagreement, 일정·범위 영향은 impact에 각 150자 이내로 쓴다. "
                   "특정 자료를 검토하라는 요청에 자료명이 적힌 것만으로 읽었다고 하지 않는다. "
                   "확인에 필요한 파일·문서 본문이 제공되지 않으면 gaps의 source_material에 표시한다.")
+        if project_sources is not None:
+            guide += (" 이 답변은 프로젝트의 실제 역할 산출물이다. 판단과 제안은 읽은 자료에서 확인한 내용에 한정한다. "
+                      "요약·이견·영향은 비공개 원문과 개인정보를 옮기지 않고 업무상 의미만 설명한다. "
+                      "최종 문서나 외부 제출에 대한 사용자 확정을 대신하지 않는다.")
         fields = {**spec["properties"], "disagreement": STRING, "impact": STRING}
         result = generate(author, guide, context, schema(fields))
         for key in ("disagreement", "impact"):
@@ -58,13 +66,15 @@ def unversioned_paper(role, data, channel, work, executable, generate):
         return result
 
     doc = write_paper(role, "material", sources, task, review)
-    if doc["missing"]:
+    if doc["missing"] and project_sources is None:
         raise MissingMaterial(doc["missing"])
     doc.update(project=data["project_name"], topic=data["agenda_title"])
     body, _, evidence = doc["body"].rpartition("\n\n근거\n")
     doc["body"] = (f"{body}\n\n이견\n{findings['disagreement']}\n\n일정·범위 영향\n{findings['impact']}"
                    f"\n\n근거\n{evidence}")
     fields = {"conclusion": doc["summary"][:250], "evidence": evidence[:200], **findings}
+    if project_sources is not None:
+        fields["evidence"] = f"지정된 원문 {len(sources)}건의 본문과 근거를 대조했습니다. 상세 근거는 역할 문서에 있습니다."
     return doc, fields
 
 

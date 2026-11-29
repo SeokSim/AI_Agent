@@ -18,6 +18,42 @@ ROLE_BRIEFS = {
     "Project_Coach": ("주어진 시간에 수행할 가장 작은 과제는 무엇인가요?", "실행 단계·시간·완료 기준"),
     "Project_Manager": ("어떤 프로젝트 사실과 자료를 근거로 사용할 수 있나요?", "확인 사실·원본 위치·미확인 사항"),
 }
+PROJECT_WORK_ROLES = frozenset(ROLE_BRIEFS)
+
+
+def owner_role_briefs(text, roles):
+    """Only called with the designated owner's in-scope request text."""
+    result = {}
+    for role in roles:
+        matches = re.findall(r"(?im)^\s*(?:[-•*]|\d+[.)])?\s*\*{0,2}" + re.escape(role)
+                             + r"\*{0,2}(?:은|는|가|이|도|에게|에겐|[ \t]*(?:[:：—-]))[ \t]*([^\n]+)", text)
+        if matches:
+            result[role] = " ".join(line.strip() for line in matches)[:900]
+    return result
+
+
+def project_tasks(roles, assignments):
+    """Construct only the tasks proposed for this meeting, preserving dependencies."""
+    tasks = {}
+    for role in roles:
+        if role not in ROLE_BRIEFS:
+            continue
+        question, expected = ROLE_BRIEFS[role]
+        assignment = assignments.get(role, {})
+        # Legacy approved rosters predate recorded dependencies. A writer can use
+        # an analyst's completed review when both took part in the same kickoff.
+        depends = assignment.get("depends_on")
+        if depends is None:
+            depends = ["Position_Analyst"] if role == "Application_Writer" and "Position_Analyst" in roles else []
+        tasks[role] = {"question": assignment.get("reason") or question, "expected": expected,
+                       "sources": "착수 요청에서 지정한 원본 자료", "depends": depends}
+    ready = set()
+    while len(ready) < len(tasks):
+        following = {role for role, task in tasks.items() if role not in ready and set(task["depends"]) <= ready}
+        if not following:
+            raise MeetingInput("같은 안건의 검토 역할 사이에서 먼저 완료할 업무를 확인해 주세요.")
+        ready.update(following)
+    return tasks
 KEY = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
 TS = r"[0-9]{9,16}\.[0-9]{6}"
 USER = r"[UW][A-Z0-9]+"
@@ -120,6 +156,33 @@ def options_for(text):
     if not 2 <= len(parts) <= 5 or len(set(parts)) != len(parts) or not all(is_text(x, 180) for x in parts):
         raise MeetingInput("선택지는 서로 다른 항목 2~5개를 |로 구분해 주세요.")
     return {chr(ord("A") + i): value for i, value in enumerate(parts)}
+
+
+def kickoff_decision_command(text, question_id, options):
+    letter = re.fullmatch(r"([A-Z])(?:안)?(?:으로|로)\s*확정(?:하자|할게(?:요)?|합니다)[.!]?", text)
+    if letter and letter[1] in options:
+        return f"결정 {question_id} {letter[1]}"
+    if re.fullmatch(r"검토\s*결과(?:를)?\s*채택(?:할게(?:요)?|합니다|하자)[.!]?", text):
+        if key := next((k for k, value in options.items() if value == "검토 결과를 채택"), None):
+            return f"결정 {question_id} {key}"
+    if item := re.fullmatch(r"확정\s*[:：]\s*(.{1,1200})", text, re.DOTALL):
+        return f"결정 {question_id} 직접 {item[1]}"
+    if re.fullmatch(r"(?:이번\s*안건(?:은|을)?\s*)?보류(?:할게(?:요)?|합니다|하자)[.!]?", text):
+        return f"보류 {question_id}"
+    return text
+
+
+def lead_control_text(text, lead):
+    return re.sub(rf"^<@{re.escape(lead)}(?:\|[^<>]+)?>\s*", "", text.strip())
+
+
+def kickoff_control(text):
+    if text in ("회의 상태", "회의 종합", "자료 재확인"):
+        return True
+    if re.match(r"(?:결정|보류|수정|재개)\s+Q-[0-9-]+(?:\s|$)", text):
+        return True
+    choices = {key: "검토 결과를 채택" if key == "A" else "" for key in "ABCDE"}
+    return kickoff_decision_command(text, "Q-current", choices) != text
 
 
 def fields(text, allowed, repeated=()):

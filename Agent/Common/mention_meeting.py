@@ -19,7 +19,7 @@ from Agent.Common.meeting_peer_review import compare_papers
 from Agent.Common.slack_receipts import RECEIPT_EVENT
 from Agent.Common.slack_reply import slack_reply, title_link
 from Agent.Common.workspace_tools import meeting_writing_guide
-from Agent.Project_Lead.meeting_protocol import ROLE_NAMES, metadata
+from Agent.Project_Lead.meeting_protocol import PROJECT_WORK_ROLES, ROLE_NAMES, ROLE_REPLY, ROLE_REQUEST, metadata
 from Agent.Records_Coordinator.codex_model import Model, schema
 
 
@@ -293,6 +293,7 @@ class MentionMeeting:
         self.projects = PROJECTS if projects_path is None else projects_path
         self.runtime.mkdir(parents=True, exist_ok=True)
         self.path = self.runtime / "meeting-mentions.sqlite3"
+        self.project_receiver = None
         with self.db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS turns (
                     app TEXT, team TEXT, channel TEXT, ts TEXT, thread TEXT NOT NULL, state TEXT NOT NULL,
@@ -304,6 +305,14 @@ class MentionMeeting:
             if recover:
                 db.execute("UPDATE turns SET state='queued' WHERE state='reading'")
                 db.execute("UPDATE turns SET state='unknown' WHERE state='posting'")
+        if role in PROJECT_WORK_ROLES:
+            from Agent.Common.meeting_receiver import MeetingReceiver
+            roles, _ = registry(scope["team_id"], scope["user_id"], self.registry)
+            if role in roles and "Project_Lead" in roles:
+                self.project_receiver = MeetingReceiver(
+                    self, client, scope, None, roles["Project_Lead"], role=role, documents=self.documents,
+                    audience=lambda team, owner, channel: self.audience(channel), project_store=self.projects,
+                    executable=executable)
 
     @contextmanager
     def db(self):
@@ -367,12 +376,34 @@ class MentionMeeting:
                 return False
             return db.execute("SELECT 1 FROM lead_meetings WHERE channel=? AND thread=?", (channel, thread)).fetchone() is not None
 
+    def project_owner_control(self, channel, thread, event, targets):
+        if (self.role != "Project_Lead" or targets != {self.scope["bot_user_id"]}
+                or not is_person(event, {self.scope["user_id"]}) or not self.projects.is_file()):
+            return False
+        from Agent.Project_Lead.meeting_protocol import kickoff_control, lead_control_text
+        clean = lead_control_text(event['text'], self.scope['bot_user_id'])
+        if clean == event['text'].strip() or MENTION.search(clean) or not kickoff_control(clean):
+            return False
+        with closing(sqlite3.connect(self.projects.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('lead_projects','lead_meetings')")}
+            if len(tables) != 2:
+                return False
+            return db.execute("""SELECT 1 FROM lead_projects p JOIN lead_meetings m ON m.channel=p.channel
+                WHERE p.team=? AND p.channel=? AND p.phase='ready' AND m.thread=?
+                  AND json_extract(m.body,'$.project')=p.project AND json_extract(m.body,'$.project_work')=1
+                  AND json_extract(p.body,'$.owner')=?""",
+                (self.scope['team_id'], channel, thread, self.scope['user_id'])).fetchone() is not None
+
     def accept(self, payload):
         if (payload.get("type"), payload.get("team_id"), payload.get("api_app_id")) != (
                 "event_callback", self.scope["team_id"], self.scope["app_id"]):
             return False
         event = payload.get("event") or {}
         kind, data = metadata(event)
+        if kind == ROLE_REQUEST and data.get("project_work") == 1:
+            return self.project_receiver is not None and self.project_receiver.receive(payload)
+        if (kind == ROLE_REPLY and data.get("project_work") == 1) or kind == "agent_project_work_received_v1":
+            return False
         via_metadata = event.get("type") == "message_metadata_posted"
         review_roles = data.get("review_roles")
         assigned = isinstance(review_roles, list) and self.role in review_roles
@@ -392,6 +423,8 @@ class MentionMeeting:
             return False
         bot_user = self.scope["bot_user_id"]
         targets = mentions(event.get("text", "")) if not via_metadata else set()
+        if targets and self.project_owner_control(channel, thread, event, targets):
+            return False
         thread_key = self.scope["app_id"], self.scope["team_id"], channel, thread
         close = not targets and self.role == "Project_Lead" and ts != thread and closing_request(event.get("text", ""))
         if not via_metadata and bot_user not in targets and not close:
@@ -796,6 +829,8 @@ class MentionMeeting:
         return "ready", result, 0
 
     def process_next(self):
+        if self.project_receiver is not None and self.project_receiver.process_next():
+            return True
         key = self.scope["app_id"], self.scope["team_id"]
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
