@@ -57,11 +57,49 @@ class Store:
             return db.execute("SELECT 1 FROM inbox WHERE id=? AND scope=? AND payload=? AND done=0",
                               (event_id, scope, payload)).fetchone() is not None
 
+    def receive_button(self, event_id, scope, event, complete, receipt_key, receipt, retry_failed=False):
+        """Each genuine click has an audit row. The entire prompt gets one job and one thread receipt."""
+        with self.connection() as db:
+            db.execute("PRAGMA busy_timeout=800")
+            db.execute("BEGIN IMMEDIATE")
+            click_id = event_id + ":" + event["ts"]
+            previous = db.execute("SELECT 1 FROM state WHERE kind='approval_click' AND id=?", (click_id,)).fetchone()
+            if previous:
+                return "duplicate"
+            accepted = False
+            resumed = False
+            if not complete:
+                accepted = db.execute(
+                    "INSERT OR IGNORE INTO inbox(id,scope,received,payload) VALUES(?,?,?,?)",
+                    (event_id, scope, datetime.now(timezone.utc).isoformat(), encode(event))).rowcount == 1
+                if not accepted and retry_failed:
+                    resumed = db.execute("UPDATE inbox SET done=0 WHERE id=? AND scope=? AND done=1",
+                                         (event_id, scope)).rowcount == 1
+            if accepted:
+                db.execute("INSERT OR IGNORE INTO state(kind,id,snapshot) VALUES('reply',?,?)",
+                           (receipt_key, encode(receipt)))
+            if complete:
+                status = "completed"
+            elif accepted:
+                status = "accepted"
+            else:
+                status = "resumed" if resumed else "duplicate"
+            click = {"event": event_id, "ts": event["ts"], "status": status}
+            db.execute("INSERT OR IGNORE INTO state(kind,id,snapshot) VALUES('approval_click',?,?)",
+                       (click_id, encode(click)))
+            return status
+
     def next(self):
         with self.connection() as db:
             return db.execute("""SELECT i.* FROM inbox i LEFT JOIN inbox_retry r ON i.id=r.id
                                  WHERE i.done=0 AND (r.eligible IS NULL OR r.eligible<=?)
                                  ORDER BY i.sequence LIMIT 1""", (time.time(),)).fetchone()
+
+    def finished_event(self, event_id, scope):
+        with self.connection() as db:
+            row = db.execute("SELECT payload FROM inbox WHERE id=? AND scope=? AND done=1",
+                             (event_id, scope)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def delay(self, event_id, eligible):
         with self.connection() as db:
@@ -81,6 +119,12 @@ class Store:
         with self.connection() as db:
             db.execute("INSERT INTO state VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET snapshot=excluded.snapshot",
                        (kind, key, encode(value)))
+
+    def cancel_unsent_reply(self, key, scope):
+        with self.connection() as db:
+            db.execute("""UPDATE state SET snapshot=json_set(snapshot, '$.cancelled', json('true'))
+                          WHERE kind='reply' AND id=? AND json_extract(snapshot, '$.scope')=?
+                          AND json_extract(snapshot, '$.sent') IS NULL""", (key, scope))
 
     def states(self, kind):
         with self.connection() as db:

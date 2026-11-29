@@ -60,7 +60,7 @@ class FakeSlack:
                 return iter(messages.copy())
         return iter([])
 
-    def post(self, thread, text, key, *, channel=None):
+    def post(self, thread, text, key, *, channel=None, approval_button=None, single_line_fallback=False):
         channel = channel or self.channel
         reply = {"ts": ts(9000 + len(self.posts)), "thread_ts": thread, "text": text,
                  "channel": channel, "bot_id": self.bot,
@@ -195,6 +195,19 @@ class WorkerTests(unittest.TestCase):
         git(self.shared, "add", "--", *paths)
         git(self.shared, "commit", "-m", "Project Lead test source")
         return git(self.shared, "rev-parse", "HEAD")
+
+    def advance_review(self, path):
+        checkout = self.work / "other-publisher"
+        if not checkout.exists():
+            git(self.work, "clone", "--quiet", str(self.remote), str(checkout))
+            git(checkout, "config", "user.name", "Other test publisher")
+            git(checkout, "config", "user.email", "publisher@example.com")
+        with (checkout / path).open("a", encoding="utf-8") as file:
+            file.write("parallel change\n")
+        git(checkout, "add", "--", path)
+        git(checkout, "commit", "-m", "Parallel review change")
+        git(checkout, "push", "origin", f"HEAD:{self.git.ref}")
+        return git(checkout, "rev-parse", "HEAD")
 
     def emit(self, index, *, thread=None, text="", payload=None, bot=None, event=None, channel=CHANNEL, team="TTEST",
              app="AROLE"):
@@ -435,6 +448,202 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(0, self.sheets.writes)
         self.emit(4, thread=1, text="승인 test-one " + state["approval"])
         self.assertEqual("기록 완료", self.store.get("change", "test-one")["status"])
+
+    def test_unchanged_target_keeps_approval_when_review_branch_advances(self):
+        self.connect_history()
+        git(self.shared, "push", str(self.remote), f"{self.base}:{self.git.ref}")
+        notice = self.change(self.snapshot(["Agent/main.py"]), [{"path": "Agent/main.py", "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice), channel=HISTORY)
+        approval = self.store.get("change", notice["id"])["approval"]
+        parallel = self.advance_review("docs/other.md")
+
+        self.emit(2, thread=1, text=f"승인 test-one {approval}", channel=HISTORY)
+
+        state = self.store.get("change", notice["id"])
+        self.assertEqual(("기록 완료", approval), (state["status"], state["git_approval"]))
+        self.assertEqual(parallel, git(self.remote, "rev-parse", state["sha"] + "^"))
+        self.assertEqual("Agent/main.py", git(self.remote, "diff", "--name-only", parallel, state["sha"]))
+        self.assertEqual(1, sum("[승인 대기건]" in post["text"] for post in self.slack.posts))
+        self.assertEqual(1, self.sheets.writes)
+
+    def test_accepted_approval_survives_push_race_and_restart(self):
+        notice = self.change(self.snapshot(["Agent/main.py"]), [{"path": "Agent/main.py", "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice))
+        approval = self.store.get("change", notice["id"])["approval"]
+        push = self.git.push
+
+        def concurrent_push(*args):
+            self.advance_review("docs/other.md")
+            push(*args)
+
+        with patch.object(self.git, "push", side_effect=concurrent_push):
+            self.emit(2, thread=1, text=f"승인 test-one {approval}")
+        pending = self.store.get("change", notice["id"])
+        self.assertEqual(("Git 기록 대기", approval), (pending["status"], pending["git_approval"]))
+        self.assertEqual(0, self.sheets.writes)
+        parallel = git(self.remote, "rev-parse", self.git.ref)
+
+        self.restart()
+        self.emit(3, thread=1, text="재시도 test-one")
+
+        state = self.store.get("change", notice["id"])
+        self.assertEqual("기록 완료", state["status"])
+        self.assertEqual(parallel, git(self.remote, "rev-parse", state["sha"] + "^"))
+        self.assertEqual(1, sum("[승인 대기건]" in post["text"] for post in self.slack.posts))
+        self.assertEqual(1, self.sheets.writes)
+
+    def test_approval_reply_survives_a_review_fetch_race(self):
+        notice = self.change(self.snapshot(["Agent/main.py"]), [{"path": "Agent/main.py", "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice))
+        approval = self.store.get("change", notice["id"])["approval"]
+        git_run = self.git.run
+
+        def run_with_advance(work, *args, **kwargs):
+            if args == ("fetch", "--no-tags", self.git.remote, self.git.ref):
+                # A ref lookup and its fetch now see different revisions.
+                self.advance_review("docs/other.md")
+            return git_run(work, *args, **kwargs)
+
+        git(self.shared, "push", str(self.remote), f"{self.base}:{self.git.ref}")
+        with patch.object(self.git, "run", side_effect=run_with_advance):
+            self.emit(2, thread=1, text=f"승인 test-one {approval}")
+        pending = self.store.get("change", notice["id"])
+        self.assertEqual(("Git 기록 대기", approval), (pending["status"], pending["git_approval"]))
+        self.assertEqual(0, self.sheets.writes)
+
+        self.restart()
+        self.emit(3, thread=1, text="재시도 test-one")
+        self.assertEqual("기록 완료", self.store.get("change", notice["id"])["status"])
+        self.assertEqual(1, sum("[승인 대기건]" in post["text"] for post in self.slack.posts))
+        self.assertEqual(1, self.sheets.writes)
+
+    def test_changed_target_needs_a_revised_notice_and_new_approval(self):
+        self.connect_history()
+        path = "Agent/main.py"
+        paths = [{"path": path, "kind": "M"}]
+        original = self.change(self.snapshot([path]), paths)
+        self.emit(1, bot=BOT, payload=(CHANGE, original), channel=HISTORY)
+        original_code = self.store.get("change", original["id"])["approval"]
+        parallel = self.advance_review(path)
+
+        self.emit(2, thread=1, text=f"승인 test-one {original_code}", channel=HISTORY)
+        self.assertEqual("확인 필요", self.store.get("change", original["id"])["status"])
+        self.assertIn("재통지", self.slack.posts[-1]["text"])
+        self.assertEqual(parallel, git(self.remote, "rev-parse", self.git.ref))
+        self.assertEqual(0, self.sheets.writes)
+
+        git(self.shared, "fetch", str(self.remote), self.git.ref)
+        git(self.shared, "switch", "-c", "revised-notice", parallel)
+        revised = {**self.change(self.snapshot([path]), paths), "id": "test-revised", "base": parallel}
+        self.emit(3, bot=BOT, payload=(CHANGE, revised), channel=HISTORY)
+        revised_code = self.store.get("change", revised["id"])["approval"]
+        self.assertNotEqual(original_code, revised_code)
+
+        self.emit(4, thread=3, text=f"승인 test-revised {original_code}", channel=HISTORY)
+        self.assertEqual("승인 대기", self.store.get("change", revised["id"])["status"])
+        self.assertEqual(0, self.sheets.writes)
+        self.emit(5, thread=3, text=f"승인 test-revised {revised_code}", channel=HISTORY)
+        state = self.store.get("change", revised["id"])
+        self.assertEqual("기록 완료", state["status"])
+        published = git(self.remote, "show", f"{state['sha']}:{path}").splitlines()
+        self.assertEqual(["base", "parallel change", "updated for test"], published)
+        self.assertEqual(1, self.sheets.writes)
+
+    def test_observed_target_conflict_requires_new_notice_even_after_revert(self):
+        self.connect_history()
+        path = "Agent/main.py"
+        notice = self.change(self.snapshot([path]), [{"path": path, "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice), channel=HISTORY)
+        old_code = self.store.get("change", notice["id"])["approval"]
+        self.advance_review(path)
+
+        self.emit(2, thread=1, text=f"승인 test-one {old_code}", channel=HISTORY)
+
+        conflict = self.store.get("change", notice["id"])
+        self.assertEqual("확인 필요", conflict["status"])
+        self.assertTrue(conflict["git_target_changed"])
+        self.assertNotIn("approval", conflict)
+        self.assertNotIn("git_approval", conflict)
+
+        checkout = self.work / "other-publisher"
+        git(checkout, "revert", "--no-edit", "HEAD")
+        git(checkout, "push", "origin", f"HEAD:{self.git.ref}")
+        restored = git(checkout, "rev-parse", "HEAD")
+        self.restart()
+
+        self.emit(3, thread=1, text="재시도 test-one", channel=HISTORY)
+        self.emit(4, thread=1, text=f"승인 test-one {old_code}", channel=HISTORY)
+
+        self.assertEqual(restored, git(self.remote, "rev-parse", self.git.ref))
+        self.assertEqual(0, self.sheets.writes)
+        self.assertIn("재통지", self.slack.posts[-1]["text"])
+
+    def test_legacy_pending_code_is_accepted_at_its_original_tip(self):
+        notice = self.change(self.snapshot(["Agent/main.py"]), [{"path": "Agent/main.py", "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice))
+        state = self.store.get("change", notice["id"])
+        current_code = state["approval"]
+        state["approval"] = digest([state["version"], self.git.ref, self.base])[:24]
+        self.assertNotEqual(current_code, state["approval"])
+        self.store.put("change", notice["id"], state)
+        self.restart()
+
+        self.emit(2, thread=1, text=f"승인 test-one {state['approval']}")
+
+        state = self.store.get("change", notice["id"])
+        self.assertEqual(("기록 완료", current_code), (state["status"], state["git_approval"]))
+        self.assertEqual(self.base, state["git_approval_legacy_parent"])
+        self.assertEqual(1, self.sheets.writes)
+
+    def test_legacy_approval_preserves_original_parent_across_unrelated_retry(self):
+        notice = self.change(self.snapshot(["Agent/main.py"]), [{"path": "Agent/main.py", "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice))
+        state = self.store.get("change", notice["id"])
+        current_code = state["approval"]
+        legacy = digest([state["version"], self.git.ref, self.base])[:24]
+        state["approval"] = legacy
+        self.store.put("change", notice["id"], state)
+
+        with patch.object(self.git, "push", side_effect=GitError("temporary push error")):
+            self.emit(2, thread=1, text=f"승인 test-one {legacy}")
+        migrated = self.store.get("change", notice["id"])
+        self.assertEqual((legacy, current_code, self.base),
+                         (migrated["approval"], migrated["git_approval"], migrated["git_approval_legacy_parent"]))
+        parallel = self.advance_review("docs/other.md")
+        self.restart()
+        self.emit(3, thread=1, text=f"승인 test-one {legacy}")
+
+        completed = self.store.get("change", notice["id"])
+        self.assertEqual(("기록 완료", legacy, current_code, self.base),
+                         (completed["status"], completed["approval"], completed["git_approval"],
+                          completed["git_approval_legacy_parent"]))
+        self.assertEqual(parallel, git(self.remote, "rev-parse", completed["sha"] + "^"))
+        self.assertEqual(1, self.sheets.writes)
+
+    def test_migrated_legacy_approval_expires_if_target_changed_between_parents(self):
+        path = "Agent/main.py"
+        notice = self.change(self.snapshot([path]), [{"path": path, "kind": "M"}])
+        self.emit(1, bot=BOT, payload=(CHANGE, notice))
+        state = self.store.get("change", notice["id"])
+        state["approval"] = digest([state["version"], self.git.ref, self.base])[:24]
+        self.store.put("change", notice["id"], state)
+        with patch.object(self.git, "push", side_effect=GitError("temporary push error")):
+            self.emit(2, thread=1, text=f"승인 test-one {state['approval']}")
+        self.advance_review(path)
+        checkout = self.work / "other-publisher"
+        git(checkout, "revert", "--no-edit", "HEAD")
+        git(checkout, "push", "origin", f"HEAD:{self.git.ref}")
+        restored = git(checkout, "rev-parse", "HEAD")
+
+        self.emit(3, thread=1, text="재시도 test-one")
+
+        conflict = self.store.get("change", notice["id"])
+        self.assertTrue(conflict["git_target_changed"])
+        self.assertNotIn("git_approval_legacy_parent", conflict)
+        self.assertNotIn("git_approval", conflict)
+        self.assertNotIn("approval", conflict)
+        self.assertEqual(restored, git(self.remote, "rev-parse", self.git.ref))
+        self.assertEqual(0, self.sheets.writes)
 
     def test_approved_deletion_publishes_only_deleted_path(self):
         git(self.shared, "rm", "docs/log.md")
