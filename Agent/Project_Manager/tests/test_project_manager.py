@@ -19,6 +19,7 @@ from sheets import Sheets, TABS
 from slack_archive import ArchiveError, FileRedirect, process_archive
 from slack_runtime import ThreadReply, accept, answer_status_query
 from storage import Store
+from Agent.Common.slack_receipts import SlackReceipts
 
 SETTINGS = {"team_id": "T01", "channel_id": "C01", "user_id": "U01"}
 
@@ -628,6 +629,27 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(client.posts[0]["thread_ts"], "1.1")
         self.assertEqual([(edit["ts"], edit["text"]) for edit in client.edits],
                          [("1.3", "원본을 읽고 있습니다."), ("1.3", "정리가 끝났습니다.")])
+
+    def test_archive_receipt_while_parent_is_pending(self):
+        client = Mock()
+        client.chat_postMessage.return_value = {"ts": "1700000000.000004"}
+        scope = {**SETTINGS, "app_id": "A01", "bot_user_id": "U02"}
+        receipts = SlackReceipts(self.root, client, scope)
+        thread = "1700000000.000001"
+        event = {"type": "message", "user": "U01", "channel": "C01", "ts": "1700000000.000003",
+                 "thread_ts": thread, "subtype": "file_share", "text": "자료 보관 알파", "files": [{"id": "F001"}]}
+        payload = {"type": "event_callback", "team_id": "T01", "api_app_id": "A01", "event": event}
+        for patch in ({"user": "U02"}, {"app_id": "AOTHER"}, {"edited": {"user": "U01"}}):
+            self.assertFalse(accept(self.store, scope, {**payload, "event": {**event, **patch}}, "U02", receipts))
+        self.assertTrue(accept(self.store, scope, payload, "U02", receipts))
+        self.assertFalse(accept(self.store, scope, payload, "U02", receipts))
+        self.assertIsNone(self.store.waiting())
+        self.assertTrue(receipts.post_next())
+        self.assertFalse(receipts.post_next())
+        notice = client.chat_postMessage.call_args.kwargs
+        self.assertEqual(notice["thread_ts"], thread)
+        self.assertIn("보관할 프로젝트", notice["text"])
+        self.assertNotIn("알파", notice["text"])
 
 
 if __name__ == "__main__":
