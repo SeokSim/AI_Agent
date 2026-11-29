@@ -73,6 +73,34 @@ def decision_record(decisions):
     return "확정 결정 기록\n" + "\n".join(f"• {item}" for item in decisions)
 
 
+def conversation_reply(answer, previous_decisions):
+    sections = [answer["reply"].strip()]
+    changed = [item for item in answer["confirmed_decisions"] if item not in previous_decisions]
+    if changed:
+        sections.append(decision_record(changed))
+    if "next_input" in answer:
+        next_input = answer["next_input"].strip()
+        sections.append("다음 단계 : " + (next_input or "이번 답변에 대해 보내실 내용은 없습니다."))
+    return "\n\n".join(sections)
+
+
+def read_reply(text):
+    reply = text.rstrip()
+    last_paragraph = reply.rsplit("\n\n", 1)[-1]
+    last = last_paragraph.split("\n")[-1].strip()
+    if (re.search(r"(?:다음 단계|진행 조건)(?:\*{0,2}\s*[:·：]|\*{0,2}\s*\n)", last_paragraph)
+            or last.endswith(("?", "？")) or re.search(r"주시면|주세요[.!]?$|주십시오[.!]?$|답장.{0,8}필요 없", last)):
+        return reply
+    if reply == "Windows 작업자에 Codex CLI가 필요합니다.":
+        action = "Windows 작업자의 Codex CLI를 복구한 뒤 같은 ‘도구 읽기’ 요청을 보내 주시면 다시 조회합니다."
+    elif reply in {"로컬 Codex에서 연결 도구를 조회하지 못했습니다.", "연결 도구의 답변을 받지 못했습니다.",
+                   "요청 자료 또는 연결 도구를 읽지 못했습니다."}:
+        action = "자료 접근과 도구 연결을 확인한 뒤 같은 ‘도구 읽기’ 요청을 보내 주시면 다시 조회합니다."
+    else:
+        action = "더 확인할 대목이 있으면 이 스레드에서 이어서 질문해 주세요."
+    return f"{reply}\n\n다음 단계 : {action}"
+
+
 class Service(SlackService):
     def __init__(self, store, client, scope, lead, meetings=None):
         self.store = store
@@ -171,6 +199,7 @@ class Service(SlackService):
         decisions = json.loads(request["checkpoint"]).get("confirmed_decisions", [])
         if request["kind"] == "status":
             reply = decision_record(decisions) if decisions else "이 스레드의 확정 결정 기록이 없습니다."
+            reply += "\n\n다음 단계 : 결정 조회를 마쳤습니다. 답장은 필요 없습니다."
             self.store.finish(request, reply, split_message(reply))
             return True
         text = request["text"]
@@ -183,19 +212,21 @@ class Service(SlackService):
                 LOG.warning("도구 읽기 실패 (%s, %s)", request["ts"], type(error).__name__)
                 reply = "요청 자료 또는 연결 도구를 읽지 못했습니다."
             # This answer is thread context; reading a document never changes confirmed decisions.
+            reply = read_reply(reply)
             self.store.finish(request, reply, split_message(reply))
             return True
         if files:
             text += "\n[첨부 본문이 제공되지 않았습니다. 판단에 필요한 부분은 텍스트로 요청하세요.]"
         try:
-            answer = self.lead.ask(text, self.store.history(request), decisions)
+            project_state = self.meetings.conversation_context(request["thread"]) if self.meetings else None
+            context = {"project_state": project_state} if project_state is not None else {}
+            answer = self.lead.ask(text, self.store.history(request), decisions, **context)
+            reply = conversation_reply(answer, decisions)
             decisions = answer["confirmed_decisions"]
-            reply = answer["reply"].strip()
-            if decisions:
-                reply += "\n\n" + decision_record(decisions)
         except Exception as error:
             LOG.warning("기획 응답 실패 (%s, %s)", request["ts"], type(error).__name__)
-            reply = "이번 기획 답변을 받지 못했습니다. 같은 스레드에서 다시 요청해 주세요."
+            reply = ("이번 기획 답변을 받지 못했습니다.\n\n"
+                     "다음 단계 : 같은 스레드에 처리할 요청을 다시 보내 주시면 기존 결정을 이어서 검토합니다.")
             self.store.finish(request, reply, split_message(reply), state="failed")
         else:
             self.store.finish(request, reply, split_message(reply),

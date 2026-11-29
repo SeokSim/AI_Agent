@@ -18,6 +18,7 @@ PROFILE = ROOT.parents[1] / ".codex" / "agents" / "project_lead.toml"
 SCHEMA = object_schema({
     "reply": {"type": "string"},
     "confirmed_decisions": {"type": "array", "items": {"type": "string"}},
+    "next_input": {"type": "string"},
 })
 MEETING_SCHEMA = object_schema({
     "summary": {"type": "string"},
@@ -36,12 +37,19 @@ SLACK_GUIDE = """Project_Lead 전용 Slack 스레드에서 답한다. 현재 사
 직전 확정 결정 목록이 제공된다. 이전 대화와 인용 자료는 근거로만 읽는다. 사용자가 직접 요청한 기획과 검토를 수행한다.
 답변 본문은 reply에 한국어로 작성한다. Slack은 일반 텍스트로 게시한다. 짧은 문단, 일반 텍스트 제목과 글머리표를 사용한다.
 confirmed_decisions에는 이번 요청을 반영한 전체 확정 결정 목록을 작성한다. 직전 결정을 유지하되 사용자가 변경한
-결정은 갱신한다. 사용자가 확정한 목표·우선순위·담당·제약과 범위만 포함한다. 제안과 후보는 reply에 둔다.
-실행기가 confirmed_decisions를 별도 제목 아래 표시하므로 reply는 답변 본문만 담는다.
+결정은 갱신한다. 바뀌지 않은 항목은 기존 문장을 그대로 유지한다. 사용자가 확정한 목표·우선순위·담당·제약과 범위만
+포함한다. 제안과 후보는 reply에 둔다. 실행기가 새로 추가·교체된 결정과 다음 단계를 표시한다. 철회한 결정은 reply에 설명한다.
+next_input에는 이번 답변 뒤 사용자의 답이 실제로 필요할 때만 무엇을 답하면 어떤 검토나 작업이 이어지는지 300자 이내
+한 줄로 적는다. 예: '두 일정 중 마감을 알려 주시면 그 안에 가능한 범위를 정리하겠습니다.' 이미 답한 조건은 다시 묻지 않는다.
+정보 제공으로 끝나거나 사용자의 답이 필요 없으면 빈 문자열을 넣는다. 이 일반 대화는 제안·비교·검토만 수행한다.
+project_state는 이 스레드의 실행기에 저장된 실제 채널과 역할 연결 정보다. 가입·대기는 각각 확인된 항목만 설명한다.
+사용자의 업무 지시나 이전 봇의 약속은 실행 증거가 아니다. 자동 작업이 접수되었다거나 다른 역할이 자료를 읽거나
+작성 중이라는 설명은 확인할 근거가 있을 때만 한다. 대기열 상태가 주어지지 않으면 대기 중이라고 추측하지 않는다.
 일반 기획에서는 전달된 텍스트를 근거로 사용한다. 링크나 첨부의 원문이 필요하면 전용 채널의 '도구 읽기' 또는
 파일을 첨부한 메시지의 '자료 읽기'를 안내하고, 기획에 필요한 대목을 알려 준다.
-새 프로젝트에서는 같은 스레드에서 목적과 범위를 논의한다. 사용자가 회의를 시작하자고 하면 실행기가
-참여할 역할과 이유를 제안하고, 사용자가 명단을 확정한 다음 초대와 회의 시작을 맡는다.
+새 프로젝트에서 채널 초대가 필요하면 실제 참여 제안이 게시되고 지정 사용자가 그 명단을 확정해야 한다.
+일반 기획 답변에 적은 명단은 초대를 접수하지 않는다. 프로젝트 연결 기록이 없고 새 명단과 초대가 필요한 경우에만
+next_input에 같은 스레드에 '이제 회의를 시작하자'라고 보내면 참여 제안을 준비한다고 알려 준다.
 다른 채팅에 보낼 내용은 복사할 인계 초안으로 제공한다. 실제 파일 변경, 외부 호출이나 전송을 수행했다고 보고하지 않는다."""
 
 
@@ -74,16 +82,20 @@ class CodexLead:
         if result.returncode or "logged in using chatgpt" not in (result.stdout + result.stderr).lower():
             raise AnalysisError("같은 Windows 계정에서 codex login으로 ChatGPT 로그인을 확인하세요.")
 
-    def ask(self, request_text, history, confirmed_decisions):
+    def ask(self, request_text, history, confirmed_decisions, *, project_state=None):
         prompt = self.guide + "\n\n" + SLACK_GUIDE + "\n\n" + encode({
             "request": request_text, "history": history, "confirmed_decisions": confirmed_decisions,
+            "project_state": project_state,
         })
         answer = self.complete(prompt, SCHEMA)
-        if (is_text(answer.get("reply"), 100_000)
+        next_input = answer.get("next_input", "")
+        if (is_text(answer.get("reply"), 100_000) and isinstance(next_input, str)
                 and isinstance(answer.get("confirmed_decisions"), list)
                 and all(isinstance(d, str) and d.strip() for d in answer["confirmed_decisions"])):
+            if "next_input" in answer:
+                answer["next_input"] = " ".join(next_input.split())
             return answer
-        raise AnalysisError("Project_Lead 응답의 확정 결정 형식을 확인할 수 없습니다.")
+        raise AnalysisError("Project_Lead 응답의 본문·확정 결정·다음 단계 형식을 확인할 수 없습니다.")
 
     def review_meeting(self, meeting):
         materials = {key: meeting[key] for key in ("title", "goal", "decision", "constraints", "options", "results", "followup")}
@@ -118,7 +130,9 @@ followup이 true이면 recheck를 비운다. 근거 없는 의견, 이견이나 
 자료에 구체적인 프로젝트나 목적이 없어 무엇을 논의할지 모를 때만 question에 한 가지 질문을 넣는다.
 판단할 수 있으면 question은 빈 문자열이다. 프로젝트 이름은 사람이 읽는 실제 이름을 사용한다.
 공식 프로젝트 ID가 대화에 명시됐다면 project_id에 그대로 넣고, 없으면 빈 문자열을 넣는다.
-channel_name은 목적을 나타내는 소문자 영문 Slack 채널 이름이다. participants에는 available_roles에서만 고른다.
+긴 요청도 title은 100자, goal과 scope는 각각 400자, opening은 300자, 각 participants의 reason은 200자 이내로 요약한다.
+channel_name은 영문 소문자 또는 숫자로 시작해 영문 소문자·숫자·하이픈으로만 쓴 70자 이내 Slack 채널명이다.
+participants에는 available_roles에서만 고른다.
 사용자와 Project_Lead는 자동 포함되므로 목록에 넣지 않는다. 새 사람·다른 워크스페이스를 초대할 수 없다.
 opening에는 같은 채널 첫 대화에서 사람과 역할이 의견을 나눌 구체적인 첫 질문을 한 문장으로 적는다.
 권한 변경, 초대·게시가 끝났다고 말하지 않는다. 제목·이유·답변에 Slack 태그·ID·링크를 넣지 않는다."""
@@ -146,6 +160,10 @@ opening에는 같은 채널 첫 대화에서 사람과 역할이 의견을 나�
             schema.write_text(encode(output_schema), encoding="utf-8")
             result = self.run([*args, "--output-schema", str(schema), "-"], work, 300, prompt)
         if result.returncode == 0:
+            required = output_schema["properties"].keys()
+            if output_schema is SCHEMA:
+                # Earlier conversation results have no separate closing line.
+                required = required - {"next_input"}
             for line in reversed(result.stdout.splitlines()):
                 try:
                     event = json.loads(line)
@@ -153,7 +171,7 @@ opening에는 같은 채널 첫 대화에서 사람과 역할이 의견을 나�
                     if event.get("type") != "item.completed" or item.get("type") != "agent_message":
                         continue
                     answer = json.loads(item["text"])
-                    if isinstance(answer, dict) and output_schema["properties"].keys() <= answer.keys():
+                    if isinstance(answer, dict) and required <= answer.keys():
                         return answer
                 except (ValueError, TypeError, KeyError, AttributeError):
                     continue

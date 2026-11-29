@@ -112,7 +112,7 @@ class TestMeetings(unittest.TestCase):
         self.pre_read_fetches = []
         self.restart()
 
-    def analyze(self, text, history, decisions):
+    def analyze(self, text, history, decisions, *, project_state=None):
         self.analysis.append((text, history, decisions))
         return {"reply": "기획 결과", "confirmed_decisions": ["가상 안건"]}
 
@@ -310,6 +310,9 @@ class TestMeetings(unittest.TestCase):
         self.assertEqual(len(kickoff), 1)
         self.assertIsNone(kickoff[0]["thread_ts"])
         self.assertIn("결과물", kickoff[0]["text"])
+        self.assertIn("첫 질문을 맡길 역할을 @멘션", kickoff[0]["text"].splitlines()[-1])
+        self.assertTrue(any("첫 회의 스레드에서 논의" in post["text"].splitlines()[-1]
+                            for post in self.slack.posts if post["channel"] == "CHUB"))
         self.assertEqual(self.slack.created, 1)
 
     def test_partial_natural_roster_retries_only_missing_and_opens_after_last_invite(self):
@@ -321,6 +324,7 @@ class TestMeetings(unittest.TestCase):
         self.run_pending()
         self.assertFalse(any(p["channel"] == "CNEW1" for p in self.slack.posts))
         self.assertEqual(self.flow.state.project_for("CNEW1")["phase"], "partial")
+        self.assertIn("남은 초대 다시 해줘", self.slack.posts[-1]["text"].splitlines()[-1])
         self.restart()
         self.slack.fail_invitation.clear()
         self.dispatch("CHUB", "남은 초대 다시 해줘", root)

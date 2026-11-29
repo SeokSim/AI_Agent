@@ -84,7 +84,7 @@ class ProjectChannels:
     @staticmethod
     def open_conversation(db, project, channel, body, approval):
         text = (f"{body['title']} 회의\n목표 · {body['goal']}\n이번 범위 · {body['bounds']}\n"
-                f"{body['opening']}\n이 스레드에서 의견을 나눌 역할을 @멘션해 주세요.")
+                f"{body['opening']}\n다음 단계 : 이 스레드에서 첫 질문을 맡길 역할을 @멘션하면 그 역할이 답합니다.")
         MeetingStore.queue(db, f"kickoff-{approval}", channel, "", text, "lead_project_conversation_v1",
                            {"project_id": project, "approval_ts": approval[2:-6] + "." + approval[-6:]})
 
@@ -250,6 +250,11 @@ class ProjectChannels:
         phase = ("review" if body["owner"] not in members else ("partial" if waiting else "ready"))
         if phase == "review":
             lines[0] = f"비공개 채널 {permalink_channel(channel)}을 찾았습니다. 프로젝트 승인자의 멤버십을 확인해 주세요."
+        elif phase == "ready":
+            if body.get("conversational"):
+                lines.append("다음 단계 : 초대를 마쳤습니다. 프로젝트 채널의 첫 회의 스레드에서 논의를 이어가세요.")
+            else:
+                lines.append("다음 단계 : 프로젝트 채널에서 ‘회의 <안건 제목>’으로 새 메시지를 열고 목표와 필요한 결정을 적어 주세요.")
         self.save(project, phase, body, channel, "\n".join(lines))
 
 

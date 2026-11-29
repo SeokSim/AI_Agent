@@ -114,15 +114,15 @@ class LeadToolReadThreadTests(unittest.TestCase):
         first_call, second_call, other_call = self.model.ask.call_args_list
         self.assertEqual(first_call.args[0], first["event"]["text"])
         self.assertEqual(second_call.args[0], second["event"]["text"])
-        self.assertEqual([(t["text"], t["reply"]) for t in first_call.args[1]],
+        self.assertEqual([(t["text"], t["reply"].splitlines()[0]) for t in first_call.args[1]],
                          [(root["event"]["text"], root_answer)])
-        self.assertEqual([t["reply"] for t in second_call.args[1]], [root_answer, "취합입니다."])
+        self.assertEqual([t["reply"].splitlines()[0] for t in second_call.args[1]], [root_answer, "취합입니다."])
         self.assertEqual(other_call.args[1:], ([], []))
         replies = [call.kwargs["text"] for call in self.web.chat_postMessage.call_args_list
                    if call.kwargs["thread_ts"] == root["event"]["ts"]]
         receipts = [text for text in replies if text.startswith("[접수]")]
         self.assertEqual(len(receipts), 3)
-        self.assertCountEqual([text for text in replies if text not in receipts],
+        self.assertCountEqual([text.splitlines()[0] for text in replies if text not in receipts],
                               [root_answer, "취합입니다.", "검토입니다."])
 
     def test_uncertain_receipt_does_not_block_or_repeat_final_answer(self):
@@ -150,6 +150,27 @@ class LeadToolReadThreadTests(unittest.TestCase):
         self.assertEqual(root["event"]["ts"], final["thread_ts"])
         self.model.ask.assert_not_called()
 
+    def test_read_ends_with_the_actual_next_step_and_keeps_existing_question_once(self):
+        for index, (raw, expected) in enumerate((
+            ("문항 세 개를 확인했습니다.", "더 확인할 대목이 있으면"),
+            ("로컬 Codex에서 연결 도구를 조회하지 못했습니다.", "자료 접근과 도구 연결을 확인한 뒤"),
+            ("Windows 작업자에 Codex CLI가 필요합니다.", "Codex CLI를 복구한 뒤"),
+            ("가격과 기간 중 어느 쪽을 비교할까요?", None),
+            ("본문에서 날짜를 찾지 못했습니다.\n\n다음 단계 : 제목을 주시면 같은 달의 다른 문서를 조회합니다.", None),
+        ), start=1):
+            with self.subTest(raw=raw):
+                root = message(index, "도구 읽기 회의 자료를 확인해 줘")
+                self.assertTrue(self.service.receive(root))
+                with patch("Agent.Common.workspace_tools.run_codex", return_value=raw):
+                    self.assertTrue(self.service.process_next())
+                self.drain()
+                reply = self.web.chat_postMessage.call_args.kwargs["text"]
+                if expected is None:
+                    self.assertEqual(reply, raw)
+                else:
+                    self.assertIn(expected, reply.splitlines()[-1])
+                    self.assertTrue(reply.startswith(raw + "\n"))
+
     def test_followup_receipt_arrives_while_first_model_call_is_busy(self):
         root = message(1, "합성 일정 검토")
         followup = message(2, "검토할 범위를 반으로 줄여 줘", root)
@@ -174,7 +195,7 @@ class LeadToolReadThreadTests(unittest.TestCase):
             self.assertTrue(self.service.process_next())
         self.drain()
         replies = [call.kwargs["text"] for call in self.web.chat_postMessage.call_args_list]
-        self.assertEqual(replies[-1], "첫 답변")
+        self.assertEqual(replies[-1].splitlines()[0], "첫 답변")
         self.assertEqual(sum(source_post in text for text in replies), 1)
 
     def test_uncertain_final_delivery_is_reported_on_affected_followup_receipt_only(self):

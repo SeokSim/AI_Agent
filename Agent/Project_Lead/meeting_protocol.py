@@ -1,6 +1,7 @@
 """Slack messages and explicit approval commands for Project_Lead meetings."""
 
 import re
+from html import unescape
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -36,17 +37,49 @@ MEETING_START = re.compile(
     r"열자|열어\s*(?:줘(?:요)?|주세요|보자)|잡자|잡아\s*(?:줘(?:요)?|주세요)|하자|합시다|하죠)(?:[.!。\s]*$)"
 )
 ROSTER_REQUEST = re.compile(r"(?:회의|프로젝트)\s*(?:참여자|참가자|초대|참여)\s*(?:명단|목록|역할)")
+PROJECT_START = re.compile(
+    r"(?:새(?:로운)?\s*)?프로젝트(?:로|를)?\s*(?:시작|착수)"
+    r"(?:하자|합시다|해\s*(?:줘(?:요)?|주세요))(?=\s*(?:[.!。！]|\n|$))"
+)
+NAMED_ROSTER_ACCEPT = re.compile(
+    r"(?:이\s*|그\s*)?(?:초대|참여)\s*명단(?:을)?\s*확정하고\s+"
+    r"(?P<title>[^\n]+?)\s+프로젝트(?:를)?\s*(?:시작|진행|착수)(?:하자|합시다|해\s*(?:줘(?:요)?|주세요))"
+)
+ROSTER_STATUS = re.compile(
+    r"(?:(?:지금|현재)\s*)?(?:진행\s*(?:상황|중(?:이야|인가요|이에요)?)|"
+    r"초대(?:가|는)?\s*(?:됐(?:어|나요|어요)|되었(?:어|나요|어요)|상태|상황|진행\s*상황))"
+    r"(?:\s*알려\s*(?:줘|주세요))?[.?!。？！]*"
+)
+ROSTER_APPROVAL_HELP = re.compile(
+    r"(?:(?:(?:이|그)\s*)?(?:명단(?:을)?\s*)?어떻게\s*승인(?:해(?:요)?|하면\s*(?:돼(?:요)?|되나요))|"
+    r"(?:뭐라고|어떻게)\s*(?:답|답변|대답)(?:을\s*)?하면\s*(?:돼(?:요)?|되나요))[?？.!]*"
+)
 
 
-def roster_action(text):
+def roster_action(text, *, project_title=None):
     clean = re.sub(r"[.!。！\s]+$", "", text.strip())
+    if project_title and (named := NAMED_ROSTER_ACCEPT.fullmatch(clean)):
+        named_title = " ".join(unescape(named["title"]).split())
+        pending_title = " ".join(unescape(project_title).split())
+        return "approve" if named_title == pending_title else "different_project"
     if re.fullmatch(r"(?:지금은\s*|일단\s*|우선\s*)?(?:보류(?:해|하자|해줘|해\s*주세요)?|"
                     r"(?:회의|초대)(?:는|를)?\s*(?:나중에|보류(?:하자|해줘)?|하지\s*마(?:세요)?))", clean):
         return "hold"
+    # A meeting-start clause may introduce an explicit acceptance of the same roster.
+    # Match the entire remaining reply below, including any condition or amendment.
+    clean = re.sub(r"^(?:회의|미팅)(?:를|을)?\s*시작(?:하자|합시다)(?:[,.!，]\s*|\s+)"
+                   r"(?:(?:우선|일단)\s*)?(?=그대로|그\s*명단으로|제안한\s*대로)", "", clean)
     assent = r"(?:응|네|예|그래|좋아(?:요)?|알겠(?:어|습니다))"
     if re.fullmatch(assent, clean):
         return "approve"
     lead = rf"(?:{assent}[,.!，]?\s*)?"
+    if re.fullmatch(r"맞아(?:요)?[,.!，]?\s*(?:이|그)\s*명단으로\s*(?:시작|진행|초대)"
+                    r"(?:하자|합시다|해\s*(?:줘|주세요))", clean):
+        return "approve"
+    if re.fullmatch(lead + r"(?:이|그)\s*명단으로\s*초대하고\s*첫\s*회의(?:를)?\s*시작(?:하자|합시다|해\s*(?:줘|주세요))", clean):
+        return "approve"
+    if re.fullmatch(r"제발\s+좀\s+시작하자", clean):
+        return "approve"
     if re.fullmatch(lead + r"(?:그렇게|말한\s*대로|제안한\s*대로|그대로|그\s*명단으로|이대로)\s*"
                     r"(?:하자|합시다|해(?:\s*(?:줘(?:요)?|주세요))?|가자|가죠)", clean):
         return "approve"
